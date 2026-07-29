@@ -1404,6 +1404,50 @@ namespace {
         require(corrected->pieceLimits[1].velocity <= baseline->pieceLimits[1].velocity / 2.0, "materialization correction should tighten the requested non-first piece");
         require(corrected->diagnostics.trajectoryDuration > baseline->diagnostics.trajectoryDuration, "a two-times local time scale should slow the corrected path");
 
+        auto directlyLimitedSecond = *secondLine;
+        directlyLimitedSecond.initialLimits = corrected->pieceLimits[1];
+        const std::array directlyLimitedPieces {
+            firstLine->view(),
+            directlyLimitedSecond.view(),
+        };
+        auto directlyLimitedRequest = request;
+        directlyLimitedRequest.pieces = directlyLimitedPieces;
+        path_tempo::PathPlanner directlyLimitedPlanner;
+        const auto directlyLimited = directlyLimitedPlanner.solve(directlyLimitedRequest);
+
+        require(directlyLimited.has_value(), "the final corrected limits should solve directly");
+        require(directlyLimited->pieceLimits.size() == corrected->pieceLimits.size(),
+            "cached correction passes should preserve the direct piece-limit count");
+        for (std::size_t piece = 0; piece < corrected->pieceLimits.size(); ++piece) {
+            const auto &direct = directlyLimited->pieceLimits[piece];
+            const auto &cached = corrected->pieceLimits[piece];
+            require(direct.velocity == cached.velocity
+                        && direct.acceleration == cached.acceleration
+                        && direct.jerk == cached.jerk,
+                "cached correction passes should preserve directly solved piece limits");
+        }
+        require(directlyLimited->pieceBoundaries.size() == corrected->pieceBoundaries.size(),
+            "cached correction passes should preserve the direct boundary count");
+        for (std::size_t boundary = 0; boundary < corrected->pieceBoundaries.size(); ++boundary) {
+            require(directlyLimited->pieceBoundaries[boundary].velocity
+                        == corrected->pieceBoundaries[boundary].velocity
+                    && directlyLimited->pieceBoundaries[boundary].acceleration
+                        == corrected->pieceBoundaries[boundary].acceleration,
+                "cached correction passes should preserve directly solved boundaries");
+        }
+        require(directlyLimited->timeLaw.segments.size()
+                    == corrected->timeLaw.segments.size(),
+            "cached correction passes should preserve the direct segment count");
+        for (std::size_t segment = 0; segment < corrected->timeLaw.segments.size(); ++segment) {
+            const auto &direct = directlyLimited->timeLaw.segments[segment];
+            const auto &cached = corrected->timeLaw.segments[segment];
+            require(direct.piece == cached.piece
+                        && direct.duration == cached.duration
+                        && direct.c0 == cached.c0 && direct.c1 == cached.c1
+                        && direct.c2 == cached.c2 && direct.c3 == cached.c3,
+                "cached correction passes should preserve directly solved segments");
+        }
+
         path_tempo::PathPlanner invalidPlanner;
         const auto invalid = invalidPlanner.solve(request, [](const auto &) -> std::expected<std::vector<path_tempo::PieceCorrection>, std::string> {
             return std::vector {path_tempo::PieceCorrection {.piece = 999, .requiredTimeScale = 2.0}};

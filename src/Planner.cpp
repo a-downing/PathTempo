@@ -970,6 +970,20 @@ namespace path_tempo {
             return *required <= 1.0 + CORRECTION_SIGNIFICANCE_TOLERANCE;
         };
 
+        struct BaselineTransitionCache {
+            BoundaryState beginning;
+            BoundaryState ending;
+            double maximumVelocity = 0.0;
+            double maximumAcceleration = 0.0;
+            double maximumJerk = 0.0;
+            ScalarTransition transition;
+            double correction = 1.0;
+        };
+        // A correction only tightens selected piece limits. Retain the
+        // conservative solve when another pass is required, but reuse a piece
+        // only when its complete transition request is exactly unchanged.
+        std::vector<BaselineTransitionCache> baselineCache;
+
         for (std::size_t correctionPass = 0; correctionPass < settings.maximumCorrectionPasses; ++correctionPass) {
             std::vector<double> stationCaps(stationCount, std::numeric_limits<double>::infinity());
             stationCaps.front() = beginning.velocity;
@@ -1008,14 +1022,36 @@ namespace path_tempo {
             }
 
             std::vector<ScalarTransition> baselineTransitions(localPieces.size());
+            std::vector<double> baselineCorrections(localPieces.size(), 1.0);
+            auto maximumBaselineCorrection = 1.0;
 
             for (std::size_t pieceIndex = 0; pieceIndex < localPieces.size(); ++pieceIndex) {
                 const auto &piece = localPieces[pieceIndex];
+                const auto &from = baselineBoundaryStates[pieceIndex];
+                const auto &to = baselineBoundaryStates[pieceIndex + 1];
+                const auto *cached = baselineCache.empty()
+                    ? nullptr : &baselineCache[pieceIndex];
+                const auto reusable = cached != nullptr
+                    && cached->beginning.velocity == from.velocity
+                    && cached->beginning.acceleration == from.acceleration
+                    && cached->ending.velocity == to.velocity
+                    && cached->ending.acceleration == to.acceleration
+                    && cached->maximumVelocity == piece.maximumVelocity
+                    && cached->maximumAcceleration == piece.maximumAcceleration
+                    && cached->maximumJerk == piece.maximumJerk;
+
+                if (reusable) {
+                    baselineTransitions[pieceIndex] = cached->transition;
+                    baselineCorrections[pieceIndex] = cached->correction;
+                    maximumBaselineCorrection = std::max(maximumBaselineCorrection, cached->correction);
+                    continue;
+                }
+
                 const auto transition = m_implementation->transitionPlanner.solve({
                     .piece = piece.id,
                     .length = piece.length,
-                    .beginning = baselineBoundaryStates[pieceIndex],
-                    .ending = baselineBoundaryStates[pieceIndex + 1],
+                    .beginning = from,
+                    .ending = to,
                     .maximumVelocity = piece.maximumVelocity,
                     .maximumAcceleration = piece.maximumAcceleration,
                     .maximumJerk = piece.maximumJerk,
@@ -1029,26 +1065,40 @@ namespace path_tempo {
                 }
 
                 baselineTransitions[pieceIndex] = *transition;
-            }
+                auto correction = 1.0;
 
-            std::vector<double> baselineCorrections(localPieces.size(), 1.0);
-            auto maximumBaselineCorrection = 1.0;
-
-            if (settings.applySampledCorrections) {
-                for (std::size_t pieceIndex = 0; pieceIndex < localPieces.size(); ++pieceIndex) {
-                    const auto sampledCorrection = coupledTimeScale(localPieces[pieceIndex], baselineTransitions[pieceIndex]);
-
+                if (settings.applySampledCorrections) {
+                    const auto sampledCorrection = coupledTimeScale(piece, *transition);
                     if (!sampledCorrection) {
                         return std::unexpected(sampledCorrection.error());
                     }
 
-                    baselineCorrections[pieceIndex] = *sampledCorrection > 1.0 + CORRECTION_SIGNIFICANCE_TOLERANCE ? *sampledCorrection * CORRECTION_SAFETY_FACTOR : 1.0;
-                    maximumBaselineCorrection = std::max(maximumBaselineCorrection, baselineCorrections[pieceIndex]);
+                    correction = *sampledCorrection > 1.0 + CORRECTION_SIGNIFICANCE_TOLERANCE ? *sampledCorrection * CORRECTION_SAFETY_FACTOR : 1.0;
                 }
+
+                baselineCorrections[pieceIndex] = correction;
+                maximumBaselineCorrection = std::max(maximumBaselineCorrection, correction);
             }
+
+            const auto retainBaselineTransitions = [&] {
+                baselineCache.resize(localPieces.size());
+                for (std::size_t pieceIndex = 0; pieceIndex < localPieces.size(); ++pieceIndex) {
+                    const auto &piece = localPieces[pieceIndex];
+                    baselineCache[pieceIndex] = {
+                        .beginning = baselineBoundaryStates[pieceIndex],
+                        .ending = baselineBoundaryStates[pieceIndex + 1],
+                        .maximumVelocity = piece.maximumVelocity,
+                        .maximumAcceleration = piece.maximumAcceleration,
+                        .maximumJerk = piece.maximumJerk,
+                        .transition = baselineTransitions[pieceIndex],
+                        .correction = baselineCorrections[pieceIndex],
+                    };
+                }
+            };
 
             if (maximumBaselineCorrection > 1.0 + CORRECTION_SIGNIFICANCE_TOLERANCE) {
                 appliedSampledCorrection = true;
+                retainBaselineTransitions();
 
                 for (std::size_t pieceIndex = 0; pieceIndex < localPieces.size(); ++pieceIndex) {
                     if (baselineCorrections[pieceIndex] <= 1.0 + CORRECTION_SIGNIFICANCE_TOLERANCE) {
@@ -1541,6 +1591,7 @@ namespace path_tempo {
             }
 
             appliedMaterializationCorrection = true;
+            retainBaselineTransitions();
 
             for (std::size_t pieceIndex = 0; pieceIndex < localPieces.size(); ++pieceIndex) {
                 if (corrections[pieceIndex] <= 1.0 + CORRECTION_SIGNIFICANCE_TOLERANCE) {
