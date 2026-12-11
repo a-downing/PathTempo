@@ -522,7 +522,7 @@ namespace path_tempo {
 
     // Conservative zero-acceleration boundary velocities used as the feasible
     // fallback floor for local repair.
-    std::expected<std::vector<double>, PlanningError> conservativeVelocityFloor(const std::span<const SeedPiece> pieces, const std::span<const double> stationCaps, const BoundaryState &beginning, const BoundaryState &ending) {
+    std::expected<std::vector<double>, PlanningError> conservativeVelocityFloor(const std::span<detail::ReachabilityCache> cache, const std::span<const SeedPiece> pieces, const std::span<const double> stationCaps, const BoundaryState &beginning, const BoundaryState &ending) {
         std::vector<double> stationVelocity(stationCaps.begin(), stationCaps.end());
         const auto reachabilityPasses = 2 * pieces.size() + REACHABILITY_EXTRA_PASSES;
 
@@ -531,7 +531,7 @@ namespace path_tempo {
 
             for (std::size_t pieceIndex = 0; pieceIndex < pieces.size(); ++pieceIndex) {
                 const auto &piece = pieces[pieceIndex];
-                const auto reachable = reachableVelocity(stationVelocity[pieceIndex], std::min(stationCaps[pieceIndex + 1], piece.maximumVelocity), piece.length, piece.maximumAcceleration, piece.maximumJerk);
+                const auto reachable = cache[pieceIndex].solve(stationVelocity[pieceIndex], std::min(stationCaps[pieceIndex + 1], piece.maximumVelocity), piece.length, piece.maximumAcceleration, piece.maximumJerk);
 
                 if (pieceIndex + 1 == pieces.size()) {
                     if (reachable + FIXED_ENDPOINT_REACHABILITY_TOLERANCE < ending.velocity) {
@@ -546,7 +546,7 @@ namespace path_tempo {
 
             for (std::size_t pieceIndex = pieces.size(); pieceIndex-- > 0;) {
                 const auto &piece = pieces[pieceIndex];
-                const auto reachable = reachableVelocity(stationVelocity[pieceIndex + 1], std::min(stationCaps[pieceIndex], piece.maximumVelocity), piece.length, piece.maximumAcceleration, piece.maximumJerk);
+                const auto reachable = cache[pieceIndex].solve(stationVelocity[pieceIndex + 1], std::min(stationCaps[pieceIndex], piece.maximumVelocity), piece.length, piece.maximumAcceleration, piece.maximumJerk);
 
                 if (pieceIndex == 0) {
                     if (reachable + FIXED_ENDPOINT_REACHABILITY_TOLERANCE < beginning.velocity) {
@@ -983,6 +983,7 @@ namespace path_tempo {
         // conservative solve when another pass is required, but reuse a piece
         // only when its complete transition request is exactly unchanged.
         std::vector<BaselineTransitionCache> baselineCache;
+        std::vector<detail::ReachabilityCache> reachabilityCache(localPieces.size());
 
         for (std::size_t correctionPass = 0; correctionPass < settings.maximumCorrectionPasses; ++correctionPass) {
             std::vector<double> stationCaps(stationCount, std::numeric_limits<double>::infinity());
@@ -1007,7 +1008,7 @@ namespace path_tempo {
                 seedPieces.push_back({piece.length, piece.maximumVelocity, piece.maximumAcceleration, piece.maximumJerk});
             }
 
-            const auto floor = conservativeVelocityFloor(seedPieces, stationCaps, beginning, ending);
+            const auto floor = conservativeVelocityFloor(reachabilityCache, seedPieces, stationCaps, beginning, ending);
 
             if (!floor) {
                 return std::unexpected(floor.error());
@@ -1285,9 +1286,9 @@ namespace path_tempo {
                     failed = std::move(stillFailing);
                 }
 
-                const auto refineBoundary = [&](const std::size_t station) -> double {
+                const auto refineBoundary = [&](const std::size_t station, double &improvement) {
                     if (boundaryWeights[station] >= 1.0) {
-                        return 0.0;
+                        return;
                     }
 
                     const auto leftPiece = station - 1;
@@ -1335,32 +1336,56 @@ namespace path_tempo {
                     transitions[leftPiece] = bestLeft;
                     transitions[rightPiece] = bestRight;
 
-                    return originalLeft.duration() + originalRight.duration() - bestDuration;
+                    improvement += originalLeft.duration() + originalRight.duration() - bestDuration;
                 };
 
-                auto cycleImprovement = 0.0;
-
-                for (std::size_t sweep = 0; sweep < BOUNDARY_REFINEMENT_MAXIMUM_SWEEPS; ++sweep) {
-                    if (sweep % 2 == 0) {
-                        for (std::size_t station = 1; station + 1 < stationCount; ++station) {
-                            cycleImprovement += refineBoundary(station);
-                        }
-                    } else {
-                        for (std::size_t station = stationCount - 1; station-- > 1;) {
-                            cycleImprovement += refineBoundary(station);
+                // A trial depends only on the two adjacent pieces. After a
+                // stationary result, revisit it only if a neighbor changes.
+                const auto runSweeps = [&](const std::size_t maximumSweeps, const double tolerance, const auto &refine) {
+                    std::vector<bool> pending(stationCount, true);
+                    auto cycleImprovement = 0.0;
+                    const auto visit = [&](const std::size_t station) {
+                        if (!pending[station]) {
+                            return;
                         }
 
-                        if (cycleImprovement <= BOUNDARY_REFINEMENT_CONVERGENCE_TOLERANCE) {
+                        const auto before = boundaryStates[station];
+                        const auto weight = boundaryWeights[station];
+                        refine(station, cycleImprovement);
+                        const auto &after = boundaryStates[station];
+
+                        if (before.velocity != after.velocity || before.acceleration != after.acceleration || weight != boundaryWeights[station]) {
+                            pending[station - 1] = true;
+                            pending[station + 1] = true;
+                        } else {
+                            pending[station] = false;
+                        }
+                    };
+
+                    for (std::size_t sweep = 0; sweep < maximumSweeps; ++sweep) {
+                        if (sweep % 2 == 0) {
+                            for (std::size_t station = 1; station + 1 < stationCount; ++station) {
+                                visit(station);
+                            }
+                        } else {
+                            for (std::size_t station = stationCount - 1; station-- > 1;) {
+                                visit(station);
+                            }
+
+                            if (cycleImprovement <= tolerance) {
+                                break;
+                            }
+
+                            cycleImprovement = 0.0;
+                        }
+
+                        if (coupledCheckFailure) {
                             break;
                         }
-
-                        cycleImprovement = 0.0;
                     }
+                };
 
-                    if (coupledCheckFailure) {
-                        return std::unexpected(*coupledCheckFailure);
-                    }
-                }
+                runSweeps(BOUNDARY_REFINEMENT_MAXIMUM_SWEEPS, BOUNDARY_REFINEMENT_CONVERGENCE_TOLERANCE, refineBoundary);
 
                 if (coupledCheckFailure) {
                     return std::unexpected(*coupledCheckFailure);
@@ -1474,34 +1499,10 @@ namespace path_tempo {
                     return originalLeft.duration() + originalRight.duration() - bestDuration;
                 };
 
-                auto stateCycleImprovement = 0.0;
-
-                for (std::size_t sweep = 0; sweep < BOUNDARY_STATE_REFINEMENT_MAXIMUM_SWEEPS; ++sweep) {
-                    const auto refineState = [&](const std::size_t station) {
-                        stateCycleImprovement += refineAcceleration(station);
-                        stateCycleImprovement += refineVelocity(station);
-                    };
-
-                    if (sweep % 2 == 0) {
-                        for (std::size_t station = 1; station + 1 < stationCount; ++station) {
-                            refineState(station);
-                        }
-                    } else {
-                        for (std::size_t station = stationCount - 1; station-- > 1;) {
-                            refineState(station);
-                        }
-
-                        if (stateCycleImprovement <= BOUNDARY_STATE_REFINEMENT_DURATION_RESOLUTION) {
-                            break;
-                        }
-
-                        stateCycleImprovement = 0.0;
-                    }
-
-                    if (coupledCheckFailure) {
-                        return std::unexpected(*coupledCheckFailure);
-                    }
-                }
+                runSweeps(BOUNDARY_STATE_REFINEMENT_MAXIMUM_SWEEPS, BOUNDARY_STATE_REFINEMENT_DURATION_RESOLUTION, [&](const std::size_t station, double &improvement) {
+                    improvement += refineAcceleration(station);
+                    improvement += refineVelocity(station);
+                });
 
                 if (coupledCheckFailure) {
                     return std::unexpected(*coupledCheckFailure);

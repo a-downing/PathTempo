@@ -511,6 +511,13 @@ namespace {
 
         const auto reachable = path_tempo::reachableVelocity(0.0, 2.0, 1.0, 1.0, 2.0);
 
+        path_tempo::detail::ReachabilityCache cache;
+
+        for (const auto jerk : {2.0, 2.0, 0.5, 2.0}) {
+            require(cache.solve(0.0, 2.0, 1.0, 1.0, jerk) == path_tempo::reachableVelocity(0.0, 2.0, 1.0, 1.0, jerk),
+                "cached reachability must track corrected jerk limits");
+        }
+
         require(reachable > 0.0 && reachable < 2.0, "a short piece should reduce its reachable velocity cap");
         require(path_tempo::velocityTransitionDistance(0.0, reachable, 1.0, 2.0) <= 1.0, "reachable velocity should fit within the available distance");
     }
