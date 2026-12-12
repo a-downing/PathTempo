@@ -146,33 +146,6 @@ namespace path_tempo {
         return std::midpoint(fromVelocity, toVelocity) * duration;
     }
 
-    double reachableVelocity(const double fixedVelocity, const double cap, const double length, const double acceleration, const double jerk) {
-        if (cap <= fixedVelocity) {
-            return cap;
-        }
-
-        const auto available = std::max(0.0, length - std::max(REACHABILITY_ABSOLUTE_DISTANCE_MARGIN, length * REACHABILITY_RELATIVE_DISTANCE_MARGIN));
-
-        if (velocityTransitionDistance(fixedVelocity, cap, acceleration, jerk) <= available) {
-            return cap;
-        }
-
-        auto low = fixedVelocity;
-        auto high = cap;
-
-        for (unsigned iteration = 0; iteration < VELOCITY_BISECTION_ITERATIONS; ++iteration) {
-            const auto middle = std::midpoint(low, high);
-
-            if (velocityTransitionDistance(fixedVelocity, middle, acceleration, jerk) <= available) {
-                low = middle;
-            } else {
-                high = middle;
-            }
-        }
-
-        return low;
-    }
-
     // End-acceleration treatment used by the seeding distance models: Zero
     // pins acceleration to zero at the boundary; Free lets the model pick any
     // magnitude up to the acceleration limit.
@@ -232,36 +205,77 @@ namespace path_tempo {
         return fromVelocity * duration + peak * duration * duration / 2.0 - jerk * duration * duration * duration / 6.0;
     }
 
-    // Minimum transition distance between two velocities with the given
-    // end-acceleration treatments; deceleration mirrors acceleration in time.
-    double freeBoundaryTransitionDistance(const double fromVelocity, const double toVelocity, const double acceleration, const double jerk, const EndAcceleration from, const EndAcceleration to) {
-        if (toVelocity >= fromVelocity) {
-            return acceleratingTransitionDistance(fromVelocity, toVelocity, acceleration, jerk, from, to);
+    // Invert the symmetric zero-acceleration distance for a speed increase.
+    double zeroBoundaryVelocity(const double velocity, const double distance, const double acceleration, const double jerk) {
+        const auto rampChange = acceleration * acceleration / jerk;
+
+        if (distance >= (2.0 * velocity + rampChange) * (acceleration / jerk)) {
+            // With an acceleration plateau, complete the square in end speed.
+            const auto offset = velocity - rampChange / 2.0;
+
+            return std::sqrt(offset * offset + 2.0 * acceleration * distance) - rampChange / 2.0;
         }
 
-        return acceleratingTransitionDistance(toVelocity, fromVelocity, acceleration, jerk, to, from);
+        // Triangular acceleration: J*t^3 + 2*v*t = distance for ramp time t.
+        // Cardano gives t = u - p/u. Factor the difference of cubes to
+        // avoid subtracting nearly equal terms for short moves at speed.
+        const auto scaled = distance / jerk;
+        const auto p = (2.0 / 3.0) * velocity / jerk;
+        const auto half = scaled / 2.0;
+        const auto u = std::cbrt(half + std::sqrt(half * half + p * p * p));
+        if (!(u > 0.0) || !std::isfinite(u)) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+
+        const auto other = p / u;
+        const auto time = scaled / (u * u + p + other * other);
+
+        return velocity + jerk * time * time;
     }
 
-    // Highest end velocity at or above fromVelocity reachable over length with
-    // the modeled end accelerations.
     double reachableEndVelocity(const double fromVelocity, const double cap, const double length, const double acceleration, const double jerk, const EndAcceleration from, const EndAcceleration to) {
         if (cap <= fromVelocity) {
             return cap;
         }
 
         const auto available = std::max(0.0, length - std::max(REACHABILITY_ABSOLUTE_DISTANCE_MARGIN, length * REACHABILITY_RELATIVE_DISTANCE_MARGIN));
+        const auto fits = [&](const double velocity) {
+            return acceleratingTransitionDistance(fromVelocity, velocity, acceleration, jerk, from, to) <= available;
+        };
 
-        if (freeBoundaryTransitionDistance(fromVelocity, cap, acceleration, jerk, from, to) <= available) {
+        if (fits(cap)) {
             return cap;
         }
 
         auto low = fromVelocity;
         auto high = cap;
 
+        if (from == EndAcceleration::Zero && to == EndAcceleration::Zero && available > 0.0) {
+            // Verify the rounded root against the original distance model.
+            // Only return a feasible speed with an infeasible upper neighbor.
+            constexpr unsigned MAXIMUM_ROUNDING_STEPS = 6;
+            auto trial = zeroBoundaryVelocity(fromVelocity, available, acceleration, jerk);
+
+            for (unsigned step = 0; step < MAXIMUM_ROUNDING_STEPS && trial >= low && trial <= high; ++step) {
+                if (fits(trial)) {
+                    low = trial;
+                    trial = std::nextafter(low, high);
+                } else {
+                    high = trial;
+                    trial = std::nextafter(high, low);
+                }
+
+                if (trial == low || trial == high) {
+                    return low;
+                }
+            }
+        }
+
+        // Mixed endpoints and poorly scaled roots retain bracketed inversion.
         for (unsigned iteration = 0; iteration < VELOCITY_BISECTION_ITERATIONS; ++iteration) {
             const auto middle = std::midpoint(low, high);
 
-            if (freeBoundaryTransitionDistance(fromVelocity, middle, acceleration, jerk, from, to) <= available) {
+            if (fits(middle)) {
                 low = middle;
             } else {
                 high = middle;
@@ -271,33 +285,8 @@ namespace path_tempo {
         return low;
     }
 
-    // Highest start velocity at or above toVelocity that can still reach the
-    // given end velocity over length with the modeled end accelerations.
-    double reachableStartVelocity(const double toVelocity, const double cap, const double length, const double acceleration, const double jerk, const EndAcceleration from, const EndAcceleration to) {
-        if (cap <= toVelocity) {
-            return cap;
-        }
-
-        const auto available = std::max(0.0, length - std::max(REACHABILITY_ABSOLUTE_DISTANCE_MARGIN, length * REACHABILITY_RELATIVE_DISTANCE_MARGIN));
-
-        if (freeBoundaryTransitionDistance(cap, toVelocity, acceleration, jerk, from, to) <= available) {
-            return cap;
-        }
-
-        auto low = toVelocity;
-        auto high = cap;
-
-        for (unsigned iteration = 0; iteration < VELOCITY_BISECTION_ITERATIONS; ++iteration) {
-            const auto middle = std::midpoint(low, high);
-
-            if (freeBoundaryTransitionDistance(middle, toVelocity, acceleration, jerk, from, to) <= available) {
-                low = middle;
-            } else {
-                high = middle;
-            }
-        }
-
-        return low;
+    double reachableVelocity(const double fixedVelocity, const double cap, const double length, const double acceleration, const double jerk) {
+        return reachableEndVelocity(fixedVelocity, cap, length, acceleration, jerk, EndAcceleration::Zero, EndAcceleration::Zero);
     }
 
     // Piece seeding data reduced to the scalar timing inputs.
@@ -369,7 +358,8 @@ namespace path_tempo {
                 if (boundaryPlan[pieceIndex] == EndAcceleration::Free && boundaryPlan[pieceIndex + 1] == EndAcceleration::Free) {
                     reachable = std::min(std::sqrt(squared[pieceIndex + 1] + 2.0 * acceleration * piece.length), stationCaps[pieceIndex]);
                 } else {
-                    reachable = reachableStartVelocity(std::sqrt(squared[pieceIndex + 1]), stationCaps[pieceIndex], piece.length, acceleration, piece.maximumJerk, boundaryPlan[pieceIndex], boundaryPlan[pieceIndex + 1]);
+                    // Reverse time for deceleration, including both endpoint treatments.
+                    reachable = reachableEndVelocity(std::sqrt(squared[pieceIndex + 1]), stationCaps[pieceIndex], piece.length, acceleration, piece.maximumJerk, boundaryPlan[pieceIndex + 1], boundaryPlan[pieceIndex]);
                 }
 
                 if (pieceIndex == 0) {

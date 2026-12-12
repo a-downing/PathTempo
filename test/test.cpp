@@ -511,6 +511,29 @@ namespace {
 
         const auto reachable = path_tempo::reachableVelocity(0.0, 2.0, 1.0, 1.0, 2.0);
 
+        // Exercise both sides of the triangular/plateau crossover, including
+        // short moves where the speed increase is tiny relative to entry speed.
+        for (const auto speed : {0.0, 0.1, 10.0, 1000.0}) {
+            for (const auto acceleration : {0.1, 10.0, 200.0}) {
+                for (const auto jerk : {1.0, 500.0, 1e6}) {
+                    const auto crossover = (2.0 * speed + acceleration * acceleration / jerk) * acceleration / jerk;
+
+                    for (const auto ratio : {1e-4, 0.5, 1.0 - 1e-10, 1.0, 1.0 + 1e-10, 2.0, 100.0}) {
+                        const auto length = crossover * ratio / (1.0 - 1e-6);
+                        const auto available = std::max(0.0, length - std::max(1e-12, length * 1e-6));
+                        const auto cap = speed + 1e7;
+                        const auto result = path_tempo::reachableVelocity(speed, cap, length, acceleration, jerk);
+                        const auto distance = [&](const double end) {
+                            return path_tempo::velocityTransitionDistance(speed, end, acceleration, jerk);
+                        };
+
+                        require(result >= speed && result <= cap && distance(result) <= available, "inverted speed must fit the distance margin");
+                        require(distance(result + 1e-8) > available, "inverted speed should exhaust the available distance");
+                    }
+                }
+            }
+        }
+
         path_tempo::detail::ReachabilityCache cache;
 
         for (const auto jerk : {2.0, 2.0, 0.5, 2.0}) {

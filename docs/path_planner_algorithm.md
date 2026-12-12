@@ -79,7 +79,8 @@ The following values are part of the specified behavior:
 | Reachability convergence tolerance | `1e-11` | Forward/backward envelope convergence |
 | Absolute reachability distance margin | `1e-12` | Conservative length reserve |
 | Relative reachability distance margin | `1e-6` | Conservative length reserve |
-| Reachability bisections | `52` | Reachable-velocity inversion |
+| Reachability rounding checks | `6` | Maximum trials around an analytical root |
+| Reachability bisections | `52` | Mixed endpoints or fallback on the remaining bracket |
 | Reachability extra passes | `8` | Fixed-point propagation reserve |
 | Acceleration seed reserve | `1e-2` | Keeps proposal slopes inside acceleration limits |
 | Slope smoothing sweeps | `64` | Maximum alternating smoothing sweeps |
@@ -210,7 +211,33 @@ Reserve a small part of each piece length:
 availableLength = max(0, L - max(1e-12, L * 1e-6))
 ```
 
-To find the highest velocity between a fixed velocity and a cap, first test the cap with the transition-distance estimate. If it does not fit, bisect the velocity interval `52` times and retain the highest fitting value.
+Let `v` be the fixed speed and `D = availableLength`. Return the cap if it is at or below `v` or if the distance estimate at the cap fits. Otherwise the answer lies between `v` and the cap. The symmetric distance model applies in either direction.
+
+For positive `D`, the velocity increase needed to just reach peak acceleration `A` is `k = A^2 / J`. The two jerk ramps each take `A / J`, so the crossover distance is `(2*v + k) * (A / J)`.
+
+**At or above the crossover**, acceleration reaches its limit. For end speed `w`, multiply the average velocity by the transition time and complete the square to obtain the positive root.
+
+```text
+2*A*D = (v + w) * (w - v + k)
+w = sqrt((v - k/2)^2 + 2*A*D) - k/2
+```
+
+**Below the crossover**, the acceleration profile is triangular. Each ramp lasts `t`, so `w = v + J*t^2` and `J*t^3 + 2*v*t = D`. Solve this cubic using Cardano's formula.
+
+```text
+s = D / J
+p = (2/3) * v / J
+u = cbrt(s/2 + sqrt((s/2)^2 + p^3))
+r = p / u
+t = s / (u^2 + p + r^2)
+w = v + J*t^2
+```
+
+The usual expression `t = u - r` loses precision when a short move starts at high speed. Factoring `u^3 - r^3 = s` gives the quotient above without subtracting nearly equal values.
+
+**Rounding and fallback.** Start with the fitting lower bound `v` and the nonfitting upper bound at the cap. Test the estimate against the original distance function, update the corresponding bound, and use `nextafter` toward the other bound. Return the lower bound when the bounds are adjacent representable speeds. Try at most six values, including the estimate. If the estimate is nonfinite or outside the bracket, the checks do not settle, or `D` is zero, bisect the remaining bracket 52 times and return its fitting lower bound.
+
+Each piece caches one inversion result below the cap. Reuse requires an exact match of fixed speed, cap, length, acceleration limit, and jerk limit. A cap that fits immediately leaves the cached result intact.
 
 ### Forward/backward fixed point
 
@@ -235,7 +262,7 @@ A = A / scale^2
 J = J / scale^3
 ```
 
-Then restart the outer correction pass from boundary caps and rebuild the conservative profile. The non-zero proposal is not constructed until the conservative profile passes the sampled coupled checks under the current effective limits.
+Then restart the outer correction pass from boundary caps and rebuild the conservative profile. Keep baseline transitions and their correction factors in place across passes. Reuse a piece only when both endpoint states and all three effective limits match exactly. The non-zero proposal is not constructed until the conservative profile passes the sampled coupled checks under the current effective limits.
 
 ## Non-zero boundary-state proposal
 
@@ -305,7 +332,7 @@ else:
 
 For a decreasing velocity transition, swap the two velocities and swap the beginning/end acceleration treatments. This mirrors the accelerating transition in time.
 
-For cases that require inversion of these distance formulas, use the conservative available-length margin and `52` bisections from the conservative reachability calculation. The direct free-to-free squared-velocity update below intentionally uses the complete piece length.
+Use the [conservative inversion](#reachable-velocity) for two zero endpoints. With one free endpoint and one zero endpoint, test the cap using the same distance margin and use 52 bisections if it does not fit. The direct free-to-free squared-velocity update below intentionally uses the complete piece length.
 
 ### Squared-velocity envelope
 
@@ -317,7 +344,7 @@ Alternate forward and backward reductions. If both ends of a piece are free, the
 reachable = min(sqrt(w[i] + 2 * seedA[i] * L[i]), cap[i+1])
 ```
 
-The backward expression is symmetric. Otherwise, invert the applicable free/zero transition-distance formula with bisection.
+The backward expression is symmetric. For the other cases, reverse the endpoint treatments on the backward pass and use the corresponding inversion above.
 
 Stop when the largest reduction in squared velocity is no greater than `1e-11`, or after `2*n + 8` forward/backward pairs. If this envelope reports a fixed endpoint as unreachable, use `floorVelocity[i]^2` as the proposal envelope instead of failing the complete plan.
 
@@ -464,13 +491,15 @@ Every refinement at boundary `i` considers both piece `i-1` and piece `i`. Its l
 localDuration = duration(piece i-1) + duration(piece i)
 ```
 
-A trial is eligible only if both adjacent transitions solve and, when sampled checks are enabled, both required coupled scales are no greater than `1 + 1e-9`. An eligible trial replaces the current state only if:
+A trial is eligible only if both adjacent transitions solve and, when sampled checks are enabled, both required coupled scales are no greater than `1 + 1e-9`. Joint refinement and independent velocity refinement accept an eligible trial only when the following condition holds.
 
 ```text
 trialDuration + 1e-12 < bestDuration
 ```
 
-Consequently, committed changes never increase total path duration: all other pieces are unchanged, and the two changed pieces become strictly faster.
+Independent acceleration refinement uses the duration tie rule below. It can discard a losing trial before checking coupled constraints. Every accepted trial still has to pass all enabled checks.
+
+Each refinement stage starts with all internal boundaries pending. If a visit leaves velocity, acceleration, and repair weight unchanged, skip that boundary until a neighbor changes. A changed boundary remains pending and marks both neighbors for another visit.
 
 ### Joint velocity/acceleration refinement
 
