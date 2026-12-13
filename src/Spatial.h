@@ -392,7 +392,8 @@ namespace path_tempo::detail::spatial {
 
         // Minimize the ramp-weighted sum of inverse speeds. Each accepted
         // step reduces the log barrier weight when backtracking permits it.
-        double mu = 0.04;
+        constexpr double initialBarrier = 0.04;
+        double mu = initialBarrier;
         for (int iter = 0; iter < 20; ++iter) {
             if (!assemble(z, mu, true)) {
                 return false;
@@ -437,6 +438,12 @@ namespace path_tempo::detail::spatial {
             ++iterations;
             if (step >= 0.5) {
                 mu = std::max(1e-8, mu * 0.5);
+                // On coupled paths, pushing closer to the approximate barrier
+                // can increase exact transition repairs. Stop after five
+                // successful barrier reductions, not five Newton attempts.
+                if (!metrics.empty() && mu <= initialBarrier / 32) {
+                    break;
+                }
             }
         }
 

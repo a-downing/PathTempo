@@ -983,8 +983,9 @@ namespace path_tempo {
             return true;
         }
 
-        bool tryWindow(std::size_t first, std::size_t end, double factor, bool seed = false) {
+        bool tryWindow(std::size_t first, std::size_t end, bool seed = false) {
 
+            bool coupled = false;
             double length = 0, old = seed ? std::numeric_limits<double>::infinity() : 0;
             double V = std::numeric_limits<double>::infinity(), A = V, J = V;
             for (std::size_t k = first; k < end; ++k) {
@@ -992,12 +993,16 @@ namespace path_tempo {
                 V = std::min(V, p.maximumVelocity);
                 A = std::min(A, p.maximumAcceleration);
                 J = std::min(J, p.maximumJerk);
+                coupled |= p.requiresCoupledCheck;
                 length += p.length;
                 if (!seed) {
                     old += transitions[k].duration();
                 }
             }
             const auto start = boundaryStates[first], finish = boundaryStates[end];
+            // Reserve room for geometric terms only in coupled refinement
+            // trials. Seed connections still use all available authority.
+            const double factor = !seed && coupled ? 0.8 : 1.0;
             A = std::max(A * factor, std::max(std::abs(start.acceleration), std::abs(finish.acceleration)));
             J *= factor;
             if (end - first <= 6) {
@@ -1024,15 +1029,12 @@ namespace path_tempo {
 
             return publish(first, end, old, *proposal);
         }
-        // Wide windows can recover a long ramp. The reverse sweep leaves
-        // extra room for the geometric terms on curved pieces.
+        // A single pass with at least half-window overlap covers every join
+        // at the smallest width. Try long ramps before local cleanup.
         void refine() {
             for (const std::size_t width : {32, 16, 8, 5, 3, 2}) {
-                for (bool reverse : {false, true}) {
-                    for (std::size_t i = 0; i + width <= localPieces.size(); i += std::max(std::size_t{1}, width / 5)) {
-                        const auto first = reverse ? localPieces.size() - width - i : i;
-                        tryWindow(first, first + width, reverse ? 0.8 : 1.);
-                    }
+                for (std::size_t first = 0; first + width <= localPieces.size(); first += width / 2) {
+                    tryWindow(first, first + width);
                 }
             }
         }
@@ -1042,14 +1044,14 @@ namespace path_tempo {
         bool connect(std::size_t &first, std::size_t &end) {
             const auto n = localPieces.size();
             for (std::size_t width = 1; width < n; width *= 2) {
-                if (tryWindow(0, width, 1, true)) {
+                if (tryWindow(0, width, true)) {
                     first = width;
                     break;
                 }
             }
             if (first > 0) {
                 for (std::size_t width = 1; width < n - first; width *= 2) {
-                    if (tryWindow(n - width, n, 1, true)) {
+                    if (tryWindow(n - width, n, true)) {
                         end = n - width;
                         return true;
                     }
@@ -1057,7 +1059,7 @@ namespace path_tempo {
             }
 
             first = end = 0;
-            return tryWindow(0, n, 1, true);
+            return tryWindow(0, n, true);
         }
     };
 

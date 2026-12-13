@@ -152,10 +152,17 @@ namespace path_tempo {
                     });
                 }
 
+                // Validation above covers every axis. Trailing zero components
+                // contribute nothing to any velocity, acceleration or jerk.
+                std::size_t axes = DoF;
+                while (axes > 0 && station.tangent[axes - 1] == 0 && station.curvature[axes - 1] == 0 && station.thirdDerivative[axes - 1] == 0) {
+                    --axes;
+                }
+
                 auto curvatureMagnitude = 0.0;
                 auto thirdDerivativeMagnitude = 0.0;
 
-                for (std::size_t axis = 0; axis < DoF; ++axis) {
+                for (std::size_t axis = 0; axis < axes; ++axis) {
                     curvatureMagnitude = std::hypot(curvatureMagnitude, station.curvature[axis]);
                     thirdDerivativeMagnitude = std::hypot(thirdDerivativeMagnitude, station.thirdDerivative[axis]);
                 }
@@ -170,9 +177,9 @@ namespace path_tempo {
 
                 stations.push_back({
                     .distance = stationDistance,
-                    .tangent = station.tangent,
-                    .curvature = station.curvature,
-                    .thirdDerivative = station.thirdDerivative,
+                    .tangent = std::span(station.tangent).first(axes),
+                    .curvature = std::span(station.curvature).first(axes),
+                    .thirdDerivative = std::span(station.thirdDerivative).first(axes),
                 });
 
                 previousDistance = stationDistance;

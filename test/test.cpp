@@ -1389,11 +1389,11 @@ namespace {
     }
 
     void testMultiPieceCurvedPlanning(path_tempo::BoundaryAccelerationMode mode) {
-        const auto first = sampledUnitCircleInterval(71, 0.0, std::numbers::pi / 4.0, 2.0, 16);
-        const auto second = sampledUnitCircleInterval(72, std::numbers::pi / 4.0, std::numbers::pi / 2.0, 2.0, 16);
+        auto first = sampledUnitCircleInterval(71, 0.0, std::numbers::pi / 4.0, 2.0, 16);
+        auto second = sampledUnitCircleInterval(72, std::numbers::pi / 4.0, std::numbers::pi / 2.0, 2.0, 16);
         const std::array pieces {first.view(), second.view()};
         path_tempo::PathPlanner planner;
-        const auto planned = planner.solve(path_tempo::PathPlanningRequest<3> {
+        const path_tempo::PathPlanningRequest<3> request {
             .pieces = pieces,
             .beginning = {},
             .ending = {},
@@ -1405,11 +1405,13 @@ namespace {
                 .coordinateJerk = {2.0, 2.0, 2.0},
             },
             .settings = {.boundaryAccelerationMode = mode},
-        });
+        };
+        const auto planned = planner.solve(request);
 
         require(planned.has_value(), "a C2 two-piece curved chain should solve");
         if (mode == path_tempo::BoundaryAccelerationMode::Spatial) {
-            require(planned->diagnostics.spatialIterations > 0, "spatial optimization should run on curves");
+            require(planned->diagnostics.spatialIterations >= 5 && planned->diagnostics.spatialIterations < 20,
+                    "a well-conditioned curved solve should reduce the barrier and finish before the iteration cap");
         }
         require(planned->pieceBoundaries[1].velocity > 0.5, "a curved velocity-cap boundary should not collapse to a stop");
         require(std::abs(planned->pieceBoundaries[1].acceleration) <= 1.0 + BOUNDARY_LIMIT_TOLERANCE,
@@ -1428,22 +1430,25 @@ namespace {
             previousAcceleration = segment.acceleration(segment.duration);
         }
 
-        const auto repeated = planner.solve(path_tempo::PathPlanningRequest<3> {
-            .pieces = pieces,
-            .beginning = {},
-            .ending = {},
-            .limits = {
-                .pathAcceleration = 1.0,
-                .pathJerk = 2.0,
-                .coordinateVelocity = {3.0, 3.0, 3.0},
-                .coordinateAcceleration = {1.0, 1.0, 1.0},
-                .coordinateJerk = {2.0, 2.0, 2.0},
-            },
-            .settings = {.boundaryAccelerationMode = mode},
-        });
-
+        const auto repeated = planner.solve(request);
         require(repeated.has_value(), "a repeated curved path should solve");
         require(!repeated->timeLaw.segments.empty(), "a repeated curved path should produce a scalar time law");
+
+        // Move the same planar geometry from XY to XZ. A trailing zero
+        // component may be omitted, but an interior zero cannot end a row.
+        for (auto *piece : {&first, &second}) {
+            for (auto &station : piece->stations) {
+                std::swap(station.tangent[1], station.tangent[2]);
+                std::swap(station.curvature[1], station.curvature[2]);
+                std::swap(station.thirdDerivative[1], station.thirdDerivative[2]);
+            }
+        }
+        const auto rotated = planner.solve(request);
+        require(rotated && rotated->timeLaw.segments.size() == planned->timeLaw.segments.size(), "axis permutation should preserve the phase count");
+        for (std::size_t i = 0; i < planned->timeLaw.segments.size(); ++i) {
+            require(std::abs(rotated->timeLaw.segments[i].duration - planned->timeLaw.segments[i].duration) <= TIME_LAW_CONTINUITY_TOLERANCE,
+                    "axis permutation with equal limits should preserve timing");
+        }
     }
 
     void testCurvedMovingBoundaryStates(path_tempo::BoundaryAccelerationMode mode, std::size_t count) {
