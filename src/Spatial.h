@@ -257,8 +257,10 @@ namespace path_tempo::detail::spatial {
 
             return std::max({piece.length, v * v / A, std::sqrt(2 * v * v * v / J)});
         };
-        const auto leftLength = rampLength(pieces.front(), states.front().velocity);
-        const auto rightLength = rampLength(pieces.back(), states.back().velocity);
+        const auto a0 = states.front().acceleration;
+        const auto a1 = states.back().acceleration;
+        const auto leftLength = a0 == 0 ? rampLength(pieces.front(), states.front().velocity) : pieces.front().length;
+        const auto rightLength = a1 == 0 ? rampLength(pieces.back(), states.back().velocity) : pieces.back().length;
         const auto modelLength = [&](std::size_t i) {
             if (i == 0) {
                 return leftLength;
@@ -266,14 +268,20 @@ namespace path_tempo::detail::spatial {
             return i + 1 == n ? rightLength : pieces[i].length;
         };
 
+        bool exactEnds = false;
         const auto initialize = [&](double scale) {
             for (std::size_t i = 1; i < n; ++i) {
                 z[2 * i] = scale * seed[i].velocity * seed[i].velocity;
             }
-            // Initial feasibility retries must keep both endpoint speeds fixed.
+            // X = v^2 and dX/ds = 2a. Keep both endpoint pairs fixed on every retry.
+            z[1] = a0;
+            z[2 * n + 1] = a1;
             // Extend each boundary inward until it meets the interior seed.
             z[0] = states.front().velocity * states.front().velocity;
             z[2 * n] = states.back().velocity * states.back().velocity;
+            if (exactEnds) {
+                return;
+            }
             for (bool reverse : {false, true}) {
                 for (std::size_t step = 1; step < n; ++step) {
                     const auto i = reverse ? n - step : step;
@@ -325,7 +333,8 @@ namespace path_tempo::detail::spatial {
                     rows[j + 1].h[1] = 2 * C * a / (gap * gap);
                 }
             }
-            for (std::size_t i = 0; i < n; ++i) {
+            const std::size_t inset = exactEnds ? 1 : 0;
+            for (std::size_t i = inset; i < n - inset; ++i) {
                 const auto &p = pieces[i];
                 auto *block = derivatives ? rows.data() + 2 * i : nullptr;
                 const auto *state = x.data() + 2 * i;
@@ -349,8 +358,9 @@ namespace path_tempo::detail::spatial {
             for (std::size_t i = 1; i < n; ++i) {
                 distance += pieces[i - 1].length;
                 const double t = distance / length;
-                z[2 * i] = z[0] + delta * t * t * (3 - 2 * t);
-                z[2 * i + 1] = 3 * delta * t * (1 - t) / length;
+                const double u = 1 - t;
+                z[2 * i] = z[0] + delta * t * t * (3 - 2 * t) + 2 * length * t * u * (u * a0 - t * a1);
+                z[2 * i + 1] = 3 * delta * t * u / length + u * (1 - 3 * t) * a0 + t * (3 * t - 2) * a1;
             }
         };
 
@@ -361,12 +371,17 @@ namespace path_tempo::detail::spatial {
         double scale = relaxed ? 0.1 : 0.4;
         initialize(scale);
         while (!assemble(z, 1, false)) {
-            if (z.front() > 0 || z[2 * n] > 0) {
+            if (!exactEnds && (z.front() > 0 || z[2 * n] > 0 || a0 != 0 || a1 != 0)) {
                 smoothRamp();
-                if (!assemble(z, 1, false)) {
-                    return false;
+                if (assemble(z, 1, false)) {
+                    break;
                 }
-                break;
+                // If the two-half model cannot fit a fixed endpoint, let the
+                // exact transition solver and local repairs join the interior.
+                exactEnds = true;
+                for (std::size_t i = 1; i < n; ++i) {
+                    z[2 * i + 1] = 0;
+                }
             }
             scale *= 0.5;
             if (scale < 1e-12) {

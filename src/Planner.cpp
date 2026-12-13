@@ -1206,8 +1206,7 @@ namespace path_tempo {
         };
 
         const bool spatialRequested = settings.boundaryAccelerationMode == BoundaryAccelerationMode::Spatial;
-        const bool spatialEligible = spatialRequested && localPieces.size() >= 2 &&
-            beginning.acceleration == 0 && ending.acceleration == 0;
+        const bool spatialEligible = spatialRequested && localPieces.size() >= 2;
         const auto validGroup = [&](const LocalPiece &piece, const ScalarTransition &transition) {
             return !settings.applySampledCorrections || coupledFeasible(piece, transition);
         };
@@ -1245,44 +1244,47 @@ namespace path_tempo {
             }
 
             auto floor = conservativeVelocityFloor(reachabilityCache, seedPieces, stationCaps, beginning, ending);
-            std::vector<BoundaryState> baselineBoundaryStates(stationCount);
-            const bool groupedFloor = !floor && spatialEligible && (beginning.velocity > 0 || ending.velocity > 0);
-            std::size_t first = 0, end = localPieces.size();
-
-            if (groupedFloor) {
-                // Keep stationCaps fixed. Defer the two reachability tests
-                // to multi-piece solves with the exact requested endpoints.
-                const auto error = floor.error();
+            // The reachability envelope assumes zero station acceleration. A
+            // fixed acceleration may need several pieces to reach that envelope.
+            std::optional<PlanningError> floorError;
+            if (!floor && spatialEligible && (beginning.velocity > 0 || ending.velocity > 0)) {
+                floorError = floor.error();
                 floor = conservativeVelocityFloor(reachabilityCache, seedPieces, stationCaps, {}, {});
-                if (!floor) {
-                    return std::unexpected(error);
-                }
-                for (std::size_t i = 0; i < stationCount; ++i) {
-                    baselineBoundaryStates[i].velocity = (*floor)[i];
-                }
+            }
+            if (!floor) {
+                return std::unexpected(floorError.value_or(floor.error()));
+            }
 
-                TransitionGroups groups{localPieces, m_implementation->transitionPlanner, validGroup, baselineBoundaryStates, baselineTransitions};
-                if (!groups.connect(first, end)) {
-                    return std::unexpected(error);
-                }
-                if (coupledCheckFailure) {
-                    return std::unexpected(*coupledCheckFailure);
-                }
-
-                std::fill(baselineKeys.begin(), baselineKeys.end(), std::array<double, 7>{});
-                std::fill(baselineCorrections.begin(), baselineCorrections.end(), 1.);
-                for (std::size_t i = 1; i < localPieces.size(); ++i) {
-                    (*floor)[i] = baselineBoundaryStates[i].velocity;
-                }
-            } else {
-                if (!floor) {
-                    return std::unexpected(floor.error());
-                }
-
+            std::vector<BoundaryState> baselineBoundaryStates(stationCount);
+            const auto initializeFloor = [&] {
                 baselineBoundaryStates.front() = beginning;
                 baselineBoundaryStates.back() = ending;
                 for (std::size_t station = 1; station + 1 < stationCount; ++station) {
                     baselineBoundaryStates[station] = {.velocity = (*floor)[station]};
+                }
+            };
+            initializeFloor();
+            std::size_t first = 0, end = localPieces.size();
+            bool groupedFloor = false;
+            if (spatialEligible && (floorError || std::abs(beginning.acceleration) > NUMERICAL_ZERO_TOLERANCE ||
+                                    std::abs(ending.acceleration) > NUMERICAL_ZERO_TOLERANCE)) {
+                TransitionGroups groups{localPieces, m_implementation->transitionPlanner, validGroup, baselineBoundaryStates, baselineTransitions};
+                groupedFloor = groups.connect(first, end);
+                if (coupledCheckFailure) {
+                    return std::unexpected(*coupledCheckFailure);
+                }
+                std::fill(baselineKeys.begin(), baselineKeys.end(), std::array<double, 7>{});
+                std::fill(baselineCorrections.begin(), baselineCorrections.end(), 1.);
+                if (groupedFloor) {
+                    for (std::size_t i = 1; i < localPieces.size(); ++i) {
+                        (*floor)[i] = baselineBoundaryStates[i].velocity;
+                    }
+                } else if (floorError) {
+                    return std::unexpected(*floorError);
+                } else {
+                    initializeFloor();
+                    first = 0;
+                    end = localPieces.size();
                 }
             }
 
@@ -1369,7 +1371,10 @@ namespace path_tempo {
             auto transitions = baselineTransitions;
 
             result.diagnostics.groupedFloor = groupedFloor;
-            if (settings.boundaryAccelerationMode != BoundaryAccelerationMode::Zero) {
+            if (spatialRequested && !spatialEligible) {
+                // A single piece has no internal stations to optimize.
+                result.diagnostics.spatialOutcome = SpatialOutcome::FixedEndpoints;
+            } else if (settings.boundaryAccelerationMode != BoundaryAccelerationMode::Zero) {
                 // Seed boundary velocities with the free-acceleration envelope,
                 // rounded at the fixed path ends, then smooth the profile so its
                 // acceleration changes at jerk-limited rates across boundaries.
@@ -1409,11 +1414,13 @@ namespace path_tempo {
                 }
 
                 assignBoundaryAccelerations(seedPieces, squared, boundaryStates);
-                bool spatialAccepted = false;
                 if (spatialRequested) {
-                    spatialAccepted = spatialEligible && detail::spatial::optimize(localPieces, baselineBoundaryStates, boundaryStates, limits, result.diagnostics.spatialIterations);
-                    result.diagnostics.spatialOutcome = !spatialEligible ? SpatialOutcome::UnsupportedBoundary :
-                        spatialAccepted ? SpatialOutcome::Accepted : SpatialOutcome::ProposalFailed;
+                    const bool proposed = detail::spatial::optimize(localPieces, baselineBoundaryStates, boundaryStates, limits, result.diagnostics.spatialIterations);
+                    result.diagnostics.spatialOutcome = proposed ? SpatialOutcome::Accepted : SpatialOutcome::ProposalFailed;
+                    if (!proposed) {
+                        // Refine only validated groups from the conservative seed.
+                        boundaryStates = baselineBoundaryStates;
+                    }
                 }
                 const auto proposedBoundaryStates = boundaryStates;
                 std::vector<double> boundaryWeights(stationCount, 1.0);
@@ -1460,7 +1467,7 @@ namespace path_tempo {
                         return true;
                     }
 
-                    return spatialAccepted && !coupledCheckFailure && groups.interpolate(i);
+                    return spatialRequested && !coupledCheckFailure && groups.interpolate(i);
                 };
 
                 for (std::size_t pieceIndex = 0; pieceIndex < localPieces.size(); ++pieceIndex) {
@@ -1477,7 +1484,7 @@ namespace path_tempo {
                 // affected boundary moves toward the feasible baseline.
                 // Exact transition solves decide feasibility at every step. The
                 // zero weight restores the baseline station exactly.
-                const auto repairFactor = spatialAccepted ? 0.3 : BOUNDARY_REPAIR_WEIGHT_FACTOR;
+                const auto repairFactor = spatialRequested ? 0.3 : BOUNDARY_REPAIR_WEIGHT_FACTOR;
                 const auto maximumRepairRounds = 2 * localPieces.size() + BOUNDARY_REPAIR_EXTRA_ROUNDS;
 
                 for (std::size_t repairRound = 0; !failed.empty(); ++repairRound) {
@@ -1644,7 +1651,7 @@ namespace path_tempo {
                     }
                 };
 
-                if (!spatialAccepted) {
+                if (!spatialRequested) {
                     runSweeps(BOUNDARY_REFINEMENT_MAXIMUM_SWEEPS, BOUNDARY_REFINEMENT_CONVERGENCE_TOLERANCE, refineBoundary);
                 }
 
@@ -1759,7 +1766,7 @@ namespace path_tempo {
                     return originalLeft.duration() + originalRight.duration() - bestDuration;
                 };
 
-                if (spatialAccepted) {
+                if (spatialRequested) {
                     groups.refine();
                 } else {
                     runSweeps(BOUNDARY_STATE_REFINEMENT_MAXIMUM_SWEEPS, BOUNDARY_STATE_REFINEMENT_DURATION_RESOLUTION, [&](const std::size_t station, double &improvement) {
@@ -1777,7 +1784,7 @@ namespace path_tempo {
                 };
 
                 if (transitionDuration(transitions) >= transitionDuration(baselineTransitions)) {
-                    if (spatialAccepted) {
+                    if (result.diagnostics.spatialOutcome == SpatialOutcome::Accepted) {
                         result.diagnostics.spatialOutcome = SpatialOutcome::BaselineRetained;
                     }
                     boundaryStates = baselineBoundaryStates;

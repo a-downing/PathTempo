@@ -55,7 +55,7 @@ namespace path_tempo {
     // still require local repairs before the final trajectory is accepted.
     enum class SpatialOutcome {
         NotRequested,
-        UnsupportedBoundary,
+        FixedEndpoints,
         ProposalFailed,
         Accepted,
         BaselineRetained,

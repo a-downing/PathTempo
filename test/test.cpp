@@ -620,13 +620,19 @@ namespace {
                 require(duration >= optimum - TIME_LAW_CONTINUITY_TOLERANCE && duration < optimum + .00005, "near-optimal subdivided line");
             }
 
-            request.beginning = {.velocity = 0.5, .acceleration = 0.05};
-            request.ending = {.velocity = 0.5, .acceleration = -0.05};
-            if (count == 16) {
-                const auto fallback = planner.solve(request);
-                require(fallback && fallback->diagnostics.spatialOutcome == SpatialOutcome::UnsupportedBoundary,
-                        "moving endpoint acceleration should select the optimized fallback");
-                require(fallback->diagnostics.spatialIterations == 0, "fallback should bypass spatial optimization");
+            for (const auto [a0, a1] : {std::pair{0.05, -0.05}, {-0.4, 0.25}, {0.0, 0.6}, {-0.7, 0.0}}) {
+                request.beginning = {.velocity = 0.5, .acceleration = a0};
+                request.ending = {.velocity = 0.5, .acceleration = a1};
+                const auto moving = planner.solve(request);
+                require(moving && moving->diagnostics.spatialOutcome == SpatialOutcome::Accepted && moving->diagnostics.spatialIterations > 0,
+                        "spatial should optimize with fixed nonzero endpoint accelerations");
+                const auto &first = moving->timeLaw.segments.front();
+                const auto &last = moving->timeLaw.segments.back();
+                require(std::abs(first.velocity(0) - 0.5) < SOLVER_ENDPOINT_TOLERANCE &&
+                            std::abs(last.velocity(last.duration) - 0.5) < SOLVER_ENDPOINT_TOLERANCE &&
+                            std::abs(first.acceleration(0) - a0) < SOLVER_ENDPOINT_TOLERANCE &&
+                            std::abs(last.acceleration(last.duration) - a1) < SOLVER_ENDPOINT_TOLERANCE,
+                        "spatial should preserve both endpoint velocities and accelerations");
             }
 
             request.beginning = {.velocity = 3};
@@ -1440,14 +1446,15 @@ namespace {
         require(!repeated->timeLaw.segments.empty(), "a repeated curved path should produce a scalar time law");
     }
 
-    void testCurvedMovingBoundaryStates(path_tempo::BoundaryAccelerationMode mode) {
-        const auto curve = sampledQuarterCircle(81, 1.5);
-        const std::array pieces {curve.view()};
+    void testCurvedMovingBoundaryStates(path_tempo::BoundaryAccelerationMode mode, std::size_t count) {
+        const auto first = count == 1 ? sampledQuarterCircle(81, 1.5) : sampledUnitCircleInterval(81, 0.0, std::numbers::pi / 4, 1.5, 16);
+        const auto second = sampledUnitCircleInterval(82, std::numbers::pi / 4, std::numbers::pi / 2, 1.5, 16);
+        const std::array pieces{first.view(), second.view()};
         const path_tempo::BoundaryState beginning {.velocity = 0.2, .acceleration = 0.05};
         const path_tempo::BoundaryState ending {.velocity = 0.25, .acceleration = -0.04};
         path_tempo::PathPlanner planner;
         const auto planned = planner.solve(path_tempo::PathPlanningRequest<3> {
-            .pieces = pieces,
+            .pieces = std::span(pieces).first(count),
             .beginning = beginning,
             .ending = ending,
             .limits = {
@@ -1462,7 +1469,14 @@ namespace {
 
         require(planned.has_value(), "a curved path with nonzero boundary PVA should solve");
         if (mode == path_tempo::BoundaryAccelerationMode::Spatial) {
-            require(planned->diagnostics.spatialOutcome == path_tempo::SpatialOutcome::UnsupportedBoundary, "nonzero endpoint acceleration should use optimized fallback");
+            using Outcome = path_tempo::SpatialOutcome;
+            const auto &diagnostics = planned->diagnostics;
+            if (count == 1) {
+                require(diagnostics.spatialOutcome == Outcome::FixedEndpoints, "single pieces should directly connect both endpoint states");
+            } else {
+                require(diagnostics.spatialIterations > 0 && (diagnostics.spatialOutcome == Outcome::Accepted || diagnostics.spatialOutcome == Outcome::BaselineRetained),
+                        "spatial should compare its curved proposal against the validated baseline");
+            }
         }
         require(std::abs(planned->timeLaw.segments.front().velocity(0.0) - beginning.velocity) <= BOUNDARY_LIMIT_TOLERANCE, "curved planning should preserve beginning velocity");
         require(std::abs(planned->timeLaw.segments.front().acceleration(0.0) - beginning.acceleration) <= BOUNDARY_LIMIT_TOLERANCE, "curved planning should preserve beginning acceleration");
@@ -1632,7 +1646,8 @@ int main() {
     testTinyNonzeroGeometryConstrainsBoundaryVelocity();
     for (const auto mode : {path_tempo::BoundaryAccelerationMode::Optimized, path_tempo::BoundaryAccelerationMode::Spatial}) {
         testMultiPieceCurvedPlanning(mode);
-        testCurvedMovingBoundaryStates(mode);
+        testCurvedMovingBoundaryStates(mode, 1);
+        testCurvedMovingBoundaryStates(mode, 2);
         testMaterializationCorrectionCallback(mode);
     }
 }
