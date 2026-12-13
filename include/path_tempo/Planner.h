@@ -48,6 +48,17 @@ namespace path_tempo {
     enum class BoundaryAccelerationMode {
         Zero,
         Optimized,
+        Spatial,
+    };
+
+    // Disposition of the last correction pass. A spatial proposal may
+    // still require local repairs before the final trajectory is accepted.
+    enum class SpatialOutcome {
+        NotRequested,
+        UnsupportedBoundary,
+        ProposalFailed,
+        Accepted,
+        BaselineRetained,
     };
 
     struct PathPlanningSettings {
@@ -70,6 +81,10 @@ namespace path_tempo {
         std::size_t correctedPieces = 0;
         double maximumAppliedTimeScale = 1.0;
         double trajectoryDuration = 0.0;
+        SpatialOutcome spatialOutcome = SpatialOutcome::NotRequested;
+        std::size_t spatialIterations = 0;
+        std::size_t repairRounds = 0;
+        bool groupedFloor = false;
     };
 
     struct PlannedPath {
@@ -103,6 +118,7 @@ namespace path_tempo {
 
     private:
         friend class ScalarTransitionPlanner;
+        friend class PathPlanner;
         bool push(const CubicTimeSegment &segment) noexcept;
     };
 
@@ -126,6 +142,7 @@ namespace path_tempo {
     };
 
     class PathPlanner {
+        struct TransitionGroups;
         struct Implementation;
         std::unique_ptr<Implementation> m_implementation;
 

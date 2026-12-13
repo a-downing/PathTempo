@@ -555,6 +555,85 @@ namespace {
         };
     }
 
+    void testSpatialPlanning() {
+        using namespace path_tempo;
+        require(PathPlanningSettings{}.boundaryAccelerationMode == BoundaryAccelerationMode::Optimized, "optimized must remain the default");
+        PathPlanner planner;
+        for (const std::size_t count : {16, 256}) {
+            std::vector<SampledPathPiece<3>> lines;
+            std::vector<PathPiece<3>> pieces;
+            lines.reserve(count);
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto x = static_cast<double>(i) / count;
+                auto line = sampleLine(Line<3>{.from = {x, 0, 0}, .to = {x + 1.0 / count, 0, 0}}, i + 1, 2.0);
+                require(line.has_value(), "spatial line fixture should sample");
+                lines.push_back(*line);
+                pieces.push_back(lines.back().view());
+            }
+
+            PathPlanningRequest<3> request{
+                .pieces = pieces,
+                .beginning = {},
+                .ending = {},
+                .limits = {.pathAcceleration = 10,
+                           .pathJerk = 500,
+                           .coordinateVelocity = {2, 2, 2},
+                           .coordinateAcceleration = {10, 10, 10},
+                           .coordinateJerk = {500, 500, 500}},
+                .settings = {.boundaryAccelerationMode = BoundaryAccelerationMode::Spatial},
+            };
+            for (auto [start, finish] : {std::pair{0., 0.}, {0., 1.}, {1., 0.}, {.5, 1.5}, {1.5, .5}, {2., 2.}}) {
+                request.beginning.velocity = start;
+                request.ending.velocity = finish;
+                const auto plan = planner.solve(request);
+                require(plan.has_value(), "spatial line should solve");
+                require(plan->diagnostics.spatialIterations > 0, "spatial optimization must run");
+                if (start != finish) {
+                    require(plan->diagnostics.spatialOutcome == SpatialOutcome::Accepted, "use spatial result on moving line");
+                }
+                if (count == 256 && std::abs(start - finish) == 1 && std::min(start, finish) == .5) {
+                    require(plan->diagnostics.groupedFloor, "dense moving line should recover its floor");
+                }
+
+                // The line is long enough to cruise. Each symmetric ramp
+                // travels at the mean of its endpoint speeds.
+                double optimum = .5;
+                for (double v : {start, finish}) {
+                    const double dv = 2 - v;
+                    const double ramp = dv < .2 ? 2 * std::sqrt(dv / 500) : dv / 10 + .02;
+                    optimum += ramp * dv / 4;
+                }
+                double position = 0, velocity = start, acceleration = 0, duration = 0;
+                for (const auto &phase : plan->timeLaw.segments) {
+                    require(std::abs(phase.position(0) - position) < TIME_LAW_CONTINUITY_TOLERANCE &&
+                                std::abs(phase.velocity(0) - velocity) < TIME_LAW_CONTINUITY_TOLERANCE &&
+                                std::abs(phase.acceleration(0) - acceleration) < TIME_LAW_CONTINUITY_TOLERANCE,
+                            "continuous spatial phases");
+                    position = phase.position(phase.duration);
+                    velocity = phase.velocity(phase.duration);
+                    acceleration = phase.acceleration(phase.duration);
+                    duration += phase.duration;
+                }
+                require(std::abs(position - 1) < TIME_LAW_CONTINUITY_TOLERANCE && std::abs(velocity - finish) < SOLVER_ENDPOINT_TOLERANCE &&
+                            std::abs(acceleration) < SOLVER_ENDPOINT_TOLERANCE,
+                        "preserve moving endpoints");
+                require(duration >= optimum - TIME_LAW_CONTINUITY_TOLERANCE && duration < optimum + .00005, "near-optimal subdivided line");
+            }
+
+            request.beginning = {.velocity = 0.5, .acceleration = 0.05};
+            request.ending = {.velocity = 0.5, .acceleration = -0.05};
+            if (count == 16) {
+                const auto fallback = planner.solve(request);
+                require(fallback && fallback->diagnostics.spatialOutcome == SpatialOutcome::UnsupportedBoundary,
+                        "moving endpoint acceleration should select the optimized fallback");
+                require(fallback->diagnostics.spatialIterations == 0, "fallback should bypass spatial optimization");
+            }
+
+            request.beginning = {.velocity = 3};
+            require(!planner.solve(request), "no fallback may exceed the requested speed cap");
+        }
+    }
+
     void testPathInputValidation() {
         const auto sampled = path_tempo::sampleLine(path_tempo::Line<3> {
             .from = {0.0, 0.0, 0.0},
@@ -1303,7 +1382,7 @@ namespace {
         require(jerkLimited.error().code == path_tempo::PlanningErrorCode::InvalidInput, "a boundary above a tiny-third-derivative velocity cap should be an input error");
     }
 
-    void testMultiPieceCurvedPlanning() {
+    void testMultiPieceCurvedPlanning(path_tempo::BoundaryAccelerationMode mode) {
         const auto first = sampledUnitCircleInterval(71, 0.0, std::numbers::pi / 4.0, 2.0, 16);
         const auto second = sampledUnitCircleInterval(72, std::numbers::pi / 4.0, std::numbers::pi / 2.0, 2.0, 16);
         const std::array pieces {first.view(), second.view()};
@@ -1319,10 +1398,13 @@ namespace {
                 .coordinateAcceleration = {1.0, 1.0, 1.0},
                 .coordinateJerk = {2.0, 2.0, 2.0},
             },
-            .settings = {},
+            .settings = {.boundaryAccelerationMode = mode},
         });
 
         require(planned.has_value(), "a C2 two-piece curved chain should solve");
+        if (mode == path_tempo::BoundaryAccelerationMode::Spatial) {
+            require(planned->diagnostics.spatialIterations > 0, "spatial optimization should run on curves");
+        }
         require(planned->pieceBoundaries[1].velocity > 0.5, "a curved velocity-cap boundary should not collapse to a stop");
         require(std::abs(planned->pieceBoundaries[1].acceleration) <= 1.0 + BOUNDARY_LIMIT_TOLERANCE,
             "a curved internal boundary should obey the shared scalar acceleration limit");
@@ -1351,14 +1433,14 @@ namespace {
                 .coordinateAcceleration = {1.0, 1.0, 1.0},
                 .coordinateJerk = {2.0, 2.0, 2.0},
             },
-            .settings = {},
+            .settings = {.boundaryAccelerationMode = mode},
         });
 
         require(repeated.has_value(), "a repeated curved path should solve");
         require(!repeated->timeLaw.segments.empty(), "a repeated curved path should produce a scalar time law");
     }
 
-    void testCurvedMovingBoundaryStates() {
+    void testCurvedMovingBoundaryStates(path_tempo::BoundaryAccelerationMode mode) {
         const auto curve = sampledQuarterCircle(81, 1.5);
         const std::array pieces {curve.view()};
         const path_tempo::BoundaryState beginning {.velocity = 0.2, .acceleration = 0.05};
@@ -1375,10 +1457,13 @@ namespace {
                 .coordinateAcceleration = {2.0, 2.0, 2.0},
                 .coordinateJerk = {4.0, 4.0, 4.0},
             },
-            .settings = {},
+            .settings = {.boundaryAccelerationMode = mode},
         });
 
         require(planned.has_value(), "a curved path with nonzero boundary PVA should solve");
+        if (mode == path_tempo::BoundaryAccelerationMode::Spatial) {
+            require(planned->diagnostics.spatialOutcome == path_tempo::SpatialOutcome::UnsupportedBoundary, "nonzero endpoint acceleration should use optimized fallback");
+        }
         require(std::abs(planned->timeLaw.segments.front().velocity(0.0) - beginning.velocity) <= BOUNDARY_LIMIT_TOLERANCE, "curved planning should preserve beginning velocity");
         require(std::abs(planned->timeLaw.segments.front().acceleration(0.0) - beginning.acceleration) <= BOUNDARY_LIMIT_TOLERANCE, "curved planning should preserve beginning acceleration");
 
@@ -1387,7 +1472,7 @@ namespace {
         require(std::abs(last.acceleration(last.duration) - ending.acceleration) <= SOLVER_ENDPOINT_TOLERANCE, "curved planning should preserve ending acceleration");
     }
 
-    void testMaterializationCorrectionCallback() {
+    void testMaterializationCorrectionCallback(path_tempo::BoundaryAccelerationMode mode) {
         const auto firstLine = path_tempo::sampleLine(path_tempo::Line<3> {
             .from = {0.0, 0.0, 0.0},
             .to = {10.0, 0.0, 0.0},
@@ -1405,7 +1490,7 @@ namespace {
             .beginning = {},
             .ending = {},
             .limits = testPathLimits(),
-            .settings = {},
+            .settings = {.boundaryAccelerationMode = mode},
         };
         path_tempo::PathPlanner baselinePlanner;
         const auto baseline = baselinePlanner.solve(request);
@@ -1532,6 +1617,7 @@ int main() {
     testTransitionLimitValidation();
     testShortTransitionVelocityTolerance();
     testVelocityReachability();
+    testSpatialPlanning();
     testPathInputValidation();
     testMultiPiecePathPlanning();
     testMultiPiecePathUsesNonzeroBoundaryAcceleration();
@@ -1544,7 +1630,9 @@ int main() {
     testShortJerkPhaseUsesBracketingDifferentialStations();
     testCurvedBoundaryRejectsGeometricJerkViolation();
     testTinyNonzeroGeometryConstrainsBoundaryVelocity();
-    testMultiPieceCurvedPlanning();
-    testCurvedMovingBoundaryStates();
-    testMaterializationCorrectionCallback();
+    for (const auto mode : {path_tempo::BoundaryAccelerationMode::Optimized, path_tempo::BoundaryAccelerationMode::Spatial}) {
+        testMultiPieceCurvedPlanning(mode);
+        testCurvedMovingBoundaryStates(mode);
+        testMaterializationCorrectionCallback(mode);
+    }
 }

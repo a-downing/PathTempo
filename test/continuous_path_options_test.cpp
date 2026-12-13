@@ -61,6 +61,12 @@ namespace {
         require(!parse({"-m", "zero", "-u", "inch", "-a", "1", "-j", "2", "-x", "geometry.txt"}), "unknown options should fail");
     }
 
+    void testSpatialOption() {
+        const auto parsed = parse({"-m", "spatial", "-u", "inch", "-a", "10", "-j", "500", "geometry.txt"});
+        require(parsed && parsed->mode == path_tempo::example::ContinuousPathMode::Spatial, "spatial should select spatial planning");
+        require(modeArgument(parsed->mode) == "spatial", "spatial argument should round trip");
+    }
+
     void testVelocityLimitScaling() {
         const auto scaled = path_tempo::example::scaleVelocityLimit(12.0, 0.5);
 
@@ -85,6 +91,7 @@ int main() {
     testExplicitVelocityScaleAndMillimeters();
     testRequiredArguments();
     testInvalidArguments();
+    testSpatialOption();
     testVelocityLimitScaling();
     testCurveIntervalCanonicalization();
 

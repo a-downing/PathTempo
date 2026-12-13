@@ -1,6 +1,7 @@
 #include "path_tempo/Planner.h"
 
 #include "BoundaryRefinement.h"
+#include "Spatial.h"
 
 #include <algorithm>
 #include <cassert>
@@ -295,12 +296,13 @@ namespace path_tempo {
         double maximumVelocity = 0.0;
         double maximumAcceleration = 0.0;
         double maximumJerk = 0.0;
+        double accelerationFraction = 1.0 - ACCELERATION_SEED_RESERVE;
     };
 
     // Acceleration bound applied while seeding so requested profiles stay
     // strictly inside the per-piece limit.
     double seedAcceleration(const SeedPiece &piece) {
-        return piece.maximumAcceleration * (1.0 - ACCELERATION_SEED_RESERVE);
+        return piece.maximumAcceleration * piece.accelerationFraction;
     }
 
     // Highest deceleration slope a piece may end with: the per-piece solver
@@ -816,6 +818,249 @@ namespace path_tempo {
 
     PathPlanner &PathPlanner::operator=(PathPlanner &&) noexcept = default;
 
+    // A proposal is accepted only after all slices pass the original limits.
+    // The same operation can construct a missing fixed-endpoint seed.
+    struct PathPlanner::TransitionGroups {
+        static constexpr double minimumSaving = 1e-8;
+        const std::vector<LocalPiece> &localPieces;
+        ScalarTransitionPlanner &planner;
+        const std::function<bool(const LocalPiece &, const ScalarTransition &)> feasible;
+        std::vector<BoundaryState> &boundaryStates;
+        std::vector<ScalarTransition> &transitions;
+        std::vector<ScalarTransition> trial{};
+
+        // Acceleration is linear. Speed extrema can also occur where it crosses zero.
+        static bool respectsLimits(const LocalPiece &piece, const CubicTimeSegment &segment, double speedTolerance = 0,
+                                   double accelerationTolerance = 0) {
+            const auto jerk = segment.jerk();
+            if (!(segment.duration > 0 &&
+                  std::abs(jerk) <= piece.maximumJerk * (1 + TRANSITION_VELOCITY_RELATIVE_TOLERANCE) + TRANSITION_ABSOLUTE_TOLERANCE)) {
+                return false;
+            }
+
+            const double extremum = jerk == 0 ? 0 : std::clamp(-segment.acceleration(0) / jerk, 0., segment.duration);
+            for (double time : {0., segment.duration, extremum}) {
+                const double v = segment.velocity(time);
+                if (!(v >= -speedTolerance && v <= piece.maximumVelocity + speedTolerance &&
+                      std::abs(segment.acceleration(time)) <= piece.maximumAcceleration + accelerationTolerance)) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        // A fastest scalar transition can reverse or violate a coupled limit.
+        // Two equal half-times h give L = (v+w)h + (a-b)h^2/3. Use the
+        // cancellation-free smaller root and validate both cubic phases.
+        bool interpolate(std::size_t i) {
+            const auto &p = localPieces[i];
+            const auto x = boundaryStates[i], y = boundaryStates[i + 1];
+            const double avg = (x.velocity + y.velocity) / 2;
+            const double disc = avg * avg + (x.acceleration - y.acceleration) * p.length / 3;
+            if (!(disc >= 0 && avg + std::sqrt(disc) > 0)) {
+                return false;
+            }
+            const double h = p.length / (avg + std::sqrt(disc));
+            const double j = (y.acceleration - x.acceleration) / (2 * h);
+            const double dj = (y.velocity - x.velocity - (x.acceleration + y.acceleration) * h) / (h * h);
+            if (!(h > 0 && std::isfinite(h) && std::abs(j) + std::abs(dj) <= p.maximumJerk)) {
+                return false;
+            }
+            ScalarTransition pair;
+            pair.beginning = x;
+            pair.ending = y;
+            double s = 0, v = x.velocity, a = x.acceleration;
+            for (double q : {j + dj, j - dj}) {
+                if (!pair.push({.piece = p.id, .duration = h, .c0 = s, .c1 = v, .c2 = a / 2, .c3 = q / 6})) {
+                    return false;
+                }
+                const auto &seg = pair.back();
+                if (!respectsLimits(p, seg)) {
+                    return false;
+                }
+                s = seg.position(h);
+                v = seg.velocity(h);
+                a = seg.acceleration(h);
+            }
+            if (!(std::abs(s - p.length) <= transitionDistanceTolerance(p.length) && std::abs(v - y.velocity) <= 1e-12 &&
+                  std::abs(a - y.acceleration) <= 1e-12)) {
+                return false;
+            }
+            if (!feasible(p, pair)) {
+                return false;
+            }
+            transitions[i] = pair;
+            return true;
+        }
+
+        bool publish(std::size_t first, std::size_t end, double old, const ScalarTransition &segments) {
+            const auto start = boundaryStates[first], finish = boundaryStates[end];
+            if (trial.size() < end - first) {
+                trial.resize(end - first);
+            }
+            auto from = start;
+            double pos = 0, duration = 0, offset = 0;
+            std::size_t idx = 0;
+            for (std::size_t k = first; k < end; ++k) {
+                const auto &p = localPieces[k];
+
+                auto &part = trial[k - first];
+                part = {};
+                part.beginning = from;
+                const double stop = pos + p.length;
+                const double tol = transitionDistanceTolerance(p.length);
+                while (idx < segments.size()) {
+                    // Rebase each cubic exactly at the cut. Keep the original
+                    // jerk, position relative to the piece and the original ID.
+                    const auto &s = segments[idx];
+                    if (s.position(s.duration) < s.position(0)) {
+                        return false;
+                    }
+
+                    const double delta = s.position(s.duration) - stop;
+                    const bool aligned = std::abs(delta) <= std::min(tol, 128 * std::numeric_limits<double>::epsilon() * std::max(1., stop));
+                    const bool cut = k + 1 < end && !aligned && delta > 0;
+
+                    const auto until = cut ? stationTime(s, stop) : s.duration;
+                    if (until > offset && !part.push({.piece = p.id,
+                                                      .duration = until - offset,
+                                                      .c0 = s.position(offset) - pos,
+                                                      .c1 = s.velocity(offset),
+                                                      .c2 = s.acceleration(offset) / 2,
+                                                      .c3 = s.c3})) {
+                        return false;
+                    }
+                    if (cut) {
+                        offset = until;
+                        break;
+                    }
+                    ++idx;
+                    offset = 0;
+                    if (k + 1 < end && aligned) {
+                        break;
+                    }
+                }
+                if (part.empty() || std::abs(part.front().c0) > tol) {
+                    return false;
+                }
+                const auto &last = part.back();
+                if (std::abs(last.position(last.duration) - p.length) > tol) {
+                    return false;
+                }
+                part.ending = {.velocity = last.velocity(last.duration), .acceleration = last.acceleration(last.duration)};
+                const double vt = std::max(TRANSITION_ABSOLUTE_TOLERANCE, p.maximumVelocity * TRANSITION_VELOCITY_RELATIVE_TOLERANCE);
+                const double at = std::max(TRANSITION_ABSOLUTE_TOLERANCE, p.maximumAcceleration * TRANSITION_VELOCITY_RELATIVE_TOLERANCE);
+                const auto &head = part.front();
+                if (std::abs(head.velocity(0) - from.velocity) > vt || std::abs(head.acceleration(0) - from.acceleration) > at) {
+                    return false;
+                }
+                if (k + 1 == end &&
+                    (std::abs(part.ending.velocity - finish.velocity) > vt || std::abs(part.ending.acceleration - finish.acceleration) > at)) {
+                    return false;
+                }
+                for (const auto &seg : part) {
+                    if (!respectsLimits(p, seg, vt, at)) {
+                        return false;
+                    }
+                }
+                if (!feasible(p, part)) {
+                    return false;
+                }
+                duration += part.duration();
+                from = part.ending;
+                pos = stop;
+            }
+            if (idx != segments.size() || duration + minimumSaving >= old) {
+                return false;
+            }
+
+            trial[end - first - 1].ending = finish;
+            for (std::size_t k = first; k < end; ++k) {
+                transitions[k] = trial[k - first];
+                boundaryStates[k] = transitions[k].beginning;
+            }
+            return true;
+        }
+
+        bool tryWindow(std::size_t first, std::size_t end, double factor, bool seed = false) {
+
+            double length = 0, old = seed ? std::numeric_limits<double>::infinity() : 0;
+            double V = std::numeric_limits<double>::infinity(), A = V, J = V;
+            for (std::size_t k = first; k < end; ++k) {
+                const auto &p = localPieces[k];
+                V = std::min(V, p.maximumVelocity);
+                A = std::min(A, p.maximumAcceleration);
+                J = std::min(J, p.maximumJerk);
+                length += p.length;
+                if (!seed) {
+                    old += transitions[k].duration();
+                }
+            }
+            const auto start = boundaryStates[first], finish = boundaryStates[end];
+            A = std::max(A * factor, std::max(std::abs(start.acceleration), std::abs(finish.acceleration)));
+            J *= factor;
+            if (end - first <= 6) {
+                V = std::max({V, start.velocity, finish.velocity});
+            }
+            if (!std::isfinite(V) || !std::isfinite(A) || !std::isfinite(J)) {
+                return false;
+            }
+            if (length >= V * (old - minimumSaving) || std::max(start.velocity, finish.velocity) > V ||
+                std::max(std::abs(start.acceleration), std::abs(finish.acceleration)) > A) {
+                return false;
+            }
+
+            const auto proposal = planner.solveSpeculative({.piece = localPieces[first].id,
+                                                            .length = length,
+                                                            .beginning = start,
+                                                            .ending = finish,
+                                                            .maximumVelocity = V,
+                                                            .maximumAcceleration = A,
+                                                            .maximumJerk = J});
+            if (!proposal || proposal->duration() + minimumSaving >= old) {
+                return false;
+            }
+
+            return publish(first, end, old, *proposal);
+        }
+        // Wide windows can recover a long ramp. The reverse sweep leaves
+        // extra room for the geometric terms on curved pieces.
+        void refine() {
+            for (const std::size_t width : {32, 16, 8, 5, 3, 2}) {
+                for (bool reverse : {false, true}) {
+                    for (std::size_t i = 0; i + width <= localPieces.size(); i += std::max(std::size_t{1}, width / 5)) {
+                        const auto first = reverse ? localPieces.size() - width - i : i;
+                        tryWindow(first, first + width, reverse ? 0.8 : 1.);
+                    }
+                }
+            }
+        }
+
+        // Widen only the connections that cannot reach the interior at zero
+        // station acceleration. The remaining interval uses the ordinary floor.
+        bool connect(std::size_t &first, std::size_t &end) {
+            const auto n = localPieces.size();
+            for (std::size_t width = 1; width < n; width *= 2) {
+                if (tryWindow(0, width, 1, true)) {
+                    first = width;
+                    break;
+                }
+            }
+            if (first > 0) {
+                for (std::size_t width = 1; width < n - first; width *= 2) {
+                    if (tryWindow(n - width, n, 1, true)) {
+                        end = n - width;
+                        return true;
+                    }
+                }
+            }
+
+            first = end = 0;
+            return tryWindow(0, n, 1, true);
+        }
+    };
+
     std::expected<PlannedPath, PlanningError> PathPlanner::solveLocal(std::vector<LocalPiece> localPieces, const PieceIndexMap &pieceIndices, const BoundaryState beginning, const BoundaryState ending, const CoupledLimits &limits, const PathPlanningSettings &settings, const MaterializationCorrection &materializationCorrection) {
         auto correctedPieces = std::vector<bool>(localPieces.size(), false);
         std::vector<double> initialMaximumVelocities;
@@ -960,11 +1205,19 @@ namespace path_tempo {
             return *required <= 1.0 + CORRECTION_SIGNIFICANCE_TOLERANCE;
         };
 
+        const bool spatialRequested = settings.boundaryAccelerationMode == BoundaryAccelerationMode::Spatial;
+        const bool spatialEligible = spatialRequested && localPieces.size() >= 2 &&
+            beginning.acceleration == 0 && ending.acceleration == 0;
+        const auto validGroup = [&](const LocalPiece &piece, const ScalarTransition &transition) {
+            return !settings.applySampledCorrections || coupledFeasible(piece, transition);
+        };
+
         // Keep the baseline in place across correction passes. Piece IDs and
         // lengths are fixed for this solve, so only states and limits can change.
         std::vector<std::array<double, 7>> baselineKeys(localPieces.size());
         std::vector<ScalarTransition> baselineTransitions(localPieces.size());
         std::vector<double> baselineCorrections(localPieces.size());
+        std::vector<unsigned> correctionHits(spatialEligible ? localPieces.size() : 0);
         std::vector<detail::ReachabilityCache> reachabilityCache(localPieces.size());
 
         for (std::size_t correctionPass = 0; correctionPass < settings.maximumCorrectionPasses; ++correctionPass) {
@@ -987,26 +1240,55 @@ namespace path_tempo {
             seedPieces.reserve(localPieces.size());
 
             for (const auto &piece : localPieces) {
-                seedPieces.push_back({piece.length, piece.maximumVelocity, piece.maximumAcceleration, piece.maximumJerk});
+                seedPieces.push_back({piece.length, piece.maximumVelocity, piece.maximumAcceleration, piece.maximumJerk,
+                    spatialEligible ? 0.75 : 1.0 - ACCELERATION_SEED_RESERVE});
             }
 
-            const auto floor = conservativeVelocityFloor(reachabilityCache, seedPieces, stationCaps, beginning, ending);
-
-            if (!floor) {
-                return std::unexpected(floor.error());
-            }
-
+            auto floor = conservativeVelocityFloor(reachabilityCache, seedPieces, stationCaps, beginning, ending);
             std::vector<BoundaryState> baselineBoundaryStates(stationCount);
-            baselineBoundaryStates.front() = beginning;
-            baselineBoundaryStates.back() = ending;
+            const bool groupedFloor = !floor && spatialEligible && (beginning.velocity > 0 || ending.velocity > 0);
+            std::size_t first = 0, end = localPieces.size();
 
-            for (std::size_t station = 1; station + 1 < stationCount; ++station) {
-                baselineBoundaryStates[station] = {.velocity = (*floor)[station]};
+            if (groupedFloor) {
+                // Keep stationCaps fixed. Defer the two reachability tests
+                // to multi-piece solves with the exact requested endpoints.
+                const auto error = floor.error();
+                floor = conservativeVelocityFloor(reachabilityCache, seedPieces, stationCaps, {}, {});
+                if (!floor) {
+                    return std::unexpected(error);
+                }
+                for (std::size_t i = 0; i < stationCount; ++i) {
+                    baselineBoundaryStates[i].velocity = (*floor)[i];
+                }
+
+                TransitionGroups groups{localPieces, m_implementation->transitionPlanner, validGroup, baselineBoundaryStates, baselineTransitions};
+                if (!groups.connect(first, end)) {
+                    return std::unexpected(error);
+                }
+                if (coupledCheckFailure) {
+                    return std::unexpected(*coupledCheckFailure);
+                }
+
+                std::fill(baselineKeys.begin(), baselineKeys.end(), std::array<double, 7>{});
+                std::fill(baselineCorrections.begin(), baselineCorrections.end(), 1.);
+                for (std::size_t i = 1; i < localPieces.size(); ++i) {
+                    (*floor)[i] = baselineBoundaryStates[i].velocity;
+                }
+            } else {
+                if (!floor) {
+                    return std::unexpected(floor.error());
+                }
+
+                baselineBoundaryStates.front() = beginning;
+                baselineBoundaryStates.back() = ending;
+                for (std::size_t station = 1; station + 1 < stationCount; ++station) {
+                    baselineBoundaryStates[station] = {.velocity = (*floor)[station]};
+                }
             }
 
             auto maximumBaselineCorrection = 1.0;
 
-            for (std::size_t pieceIndex = 0; pieceIndex < localPieces.size(); ++pieceIndex) {
+            for (std::size_t pieceIndex = first; pieceIndex < end; ++pieceIndex) {
                 const auto &piece = localPieces[pieceIndex];
                 const auto &from = baselineBoundaryStates[pieceIndex];
                 const auto &to = baselineBoundaryStates[pieceIndex + 1];
@@ -1062,9 +1344,17 @@ namespace path_tempo {
 
                     correctedPieces[pieceIndex] = true;
                     const auto factor = baselineCorrections[pieceIndex];
-                    localPieces[pieceIndex].maximumVelocity /= factor;
-                    localPieces[pieceIndex].maximumAcceleration /= factor * factor;
-                    localPieces[pieceIndex].maximumJerk /= factor * factor * factor;
+                    // Early speed cuts can push the same jerk violation
+                    // downstream on every pass. Reserve extra jerk first.
+                    auto &piece = localPieces[pieceIndex];
+                    if (!spatialEligible || ++correctionHits[pieceIndex] > 2) {
+                        piece.maximumVelocity /= factor;
+                    }
+                    piece.maximumAcceleration /= factor * factor;
+                    piece.maximumJerk /= factor * factor * factor;
+                    if (spatialEligible) {
+                        piece.maximumJerk /= factor * factor;
+                    }
                 }
 
                 continue;
@@ -1078,7 +1368,8 @@ namespace path_tempo {
             auto boundaryStates = baselineBoundaryStates;
             auto transitions = baselineTransitions;
 
-            if (settings.boundaryAccelerationMode == BoundaryAccelerationMode::Optimized) {
+            result.diagnostics.groupedFloor = groupedFloor;
+            if (settings.boundaryAccelerationMode != BoundaryAccelerationMode::Zero) {
                 // Seed boundary velocities with the free-acceleration envelope,
                 // rounded at the fixed path ends, then smooth the profile so its
                 // acceleration changes at jerk-limited rates across boundaries.
@@ -1118,6 +1409,12 @@ namespace path_tempo {
                 }
 
                 assignBoundaryAccelerations(seedPieces, squared, boundaryStates);
+                bool spatialAccepted = false;
+                if (spatialRequested) {
+                    spatialAccepted = spatialEligible && detail::spatial::optimize(localPieces, baselineBoundaryStates, boundaryStates, limits, result.diagnostics.spatialIterations);
+                    result.diagnostics.spatialOutcome = !spatialEligible ? SpatialOutcome::UnsupportedBoundary :
+                        spatialAccepted ? SpatialOutcome::Accepted : SpatialOutcome::ProposalFailed;
+                }
                 const auto proposedBoundaryStates = boundaryStates;
                 std::vector<double> boundaryWeights(stationCount, 1.0);
                 boundaryWeights.front() = 0.0;
@@ -1130,7 +1427,8 @@ namespace path_tempo {
                         proposedBoundaryStates[station].acceleration, maximumJerk, BOUNDARY_STATE_REFINEMENT_DURATION_RESOLUTION);
                     boundaryWeights[station] = resolvedWeight;
                     boundaryStates[station].velocity = std::sqrt(std::lerp(floorSquared, proposedSquared, resolvedWeight));
-                    boundaryStates[station].acceleration = proposedBoundaryStates[station].acceleration * resolvedWeight;
+                    boundaryStates[station].acceleration = std::lerp(baselineBoundaryStates[station].acceleration,
+                        proposedBoundaryStates[station].acceleration, resolvedWeight);
                 };
 
                 std::vector<std::size_t> failed;
@@ -1156,10 +1454,17 @@ namespace path_tempo {
                     return true;
                 };
 
+                TransitionGroups groups{localPieces, m_implementation->transitionPlanner, validGroup, boundaryStates, transitions};
+                const auto validatePiece = [&](std::size_t i) {
+                    if (solvePiece(i) && validGroup(localPieces[i], transitions[i])) {
+                        return true;
+                    }
+
+                    return spatialAccepted && !coupledCheckFailure && groups.interpolate(i);
+                };
+
                 for (std::size_t pieceIndex = 0; pieceIndex < localPieces.size(); ++pieceIndex) {
-                    if (!solvePiece(pieceIndex)) {
-                        failed.push_back(pieceIndex);
-                    } else if (settings.applySampledCorrections && !coupledFeasible(localPieces[pieceIndex], transitions[pieceIndex])) {
+                    if (!validatePiece(pieceIndex)) {
                         failed.push_back(pieceIndex);
                     }
                 }
@@ -1169,12 +1474,14 @@ namespace path_tempo {
                 }
 
                 // Repair infeasible proposals through a local homotopy. Each
-                // affected boundary retains sixty-five percent of its prior weight;
-                // exact transition solves decide feasibility at every step. The
-                // zero weight is the original zero-acceleration construction.
+                // affected boundary moves toward the feasible baseline.
+                // Exact transition solves decide feasibility at every step. The
+                // zero weight restores the baseline station exactly.
+                const auto repairFactor = spatialAccepted ? 0.3 : BOUNDARY_REPAIR_WEIGHT_FACTOR;
                 const auto maximumRepairRounds = 2 * localPieces.size() + BOUNDARY_REPAIR_EXTRA_ROUNDS;
 
                 for (std::size_t repairRound = 0; !failed.empty(); ++repairRound) {
+                    result.diagnostics.repairRounds = repairRound + 1;
                     if (repairRound == maximumRepairRounds) {
                         boundaryStates = baselineBoundaryStates;
                         transitions = baselineTransitions;
@@ -1204,7 +1511,7 @@ namespace path_tempo {
                         }
 
                         auto &weight = boundaryWeights[station];
-                        weight = weight <= BOUNDARY_REPAIR_MINIMUM_WEIGHT / BOUNDARY_REPAIR_WEIGHT_FACTOR ? 0.0 : weight * BOUNDARY_REPAIR_WEIGHT_FACTOR;
+                        weight = weight <= BOUNDARY_REPAIR_MINIMUM_WEIGHT / repairFactor ? 0.0 : weight * repairFactor;
                         setBoundaryWeight(station, weight);
                         changed = true;
                         dirty[station - 1] = true;
@@ -1226,9 +1533,7 @@ namespace path_tempo {
                             continue;
                         }
 
-                        if (!solvePiece(pieceIndex)) {
-                            stillFailing.push_back(pieceIndex);
-                        } else if (settings.applySampledCorrections && !coupledFeasible(localPieces[pieceIndex], transitions[pieceIndex])) {
+                        if (!validatePiece(pieceIndex)) {
                             stillFailing.push_back(pieceIndex);
                         }
                     }
@@ -1339,7 +1644,9 @@ namespace path_tempo {
                     }
                 };
 
-                runSweeps(BOUNDARY_REFINEMENT_MAXIMUM_SWEEPS, BOUNDARY_REFINEMENT_CONVERGENCE_TOLERANCE, refineBoundary);
+                if (!spatialAccepted) {
+                    runSweeps(BOUNDARY_REFINEMENT_MAXIMUM_SWEEPS, BOUNDARY_REFINEMENT_CONVERGENCE_TOLERANCE, refineBoundary);
+                }
 
                 if (coupledCheckFailure) {
                     return std::unexpected(*coupledCheckFailure);
@@ -1452,10 +1759,14 @@ namespace path_tempo {
                     return originalLeft.duration() + originalRight.duration() - bestDuration;
                 };
 
-                runSweeps(BOUNDARY_STATE_REFINEMENT_MAXIMUM_SWEEPS, BOUNDARY_STATE_REFINEMENT_DURATION_RESOLUTION, [&](const std::size_t station, double &improvement) {
-                    improvement += refineAcceleration(station);
-                    improvement += refineVelocity(station);
-                });
+                if (spatialAccepted) {
+                    groups.refine();
+                } else {
+                    runSweeps(BOUNDARY_STATE_REFINEMENT_MAXIMUM_SWEEPS, BOUNDARY_STATE_REFINEMENT_DURATION_RESOLUTION, [&](const std::size_t station, double &improvement) {
+                        improvement += refineAcceleration(station);
+                        improvement += refineVelocity(station);
+                    });
+                }
 
                 if (coupledCheckFailure) {
                     return std::unexpected(*coupledCheckFailure);
@@ -1466,6 +1777,9 @@ namespace path_tempo {
                 };
 
                 if (transitionDuration(transitions) >= transitionDuration(baselineTransitions)) {
+                    if (spatialAccepted) {
+                        result.diagnostics.spatialOutcome = SpatialOutcome::BaselineRetained;
+                    }
                     boundaryStates = baselineBoundaryStates;
                     transitions = baselineTransitions;
                 }

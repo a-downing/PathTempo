@@ -38,7 +38,7 @@ namespace path_tempo {
             });
         }
 
-        if (!std::isfinite(request.beginning.velocity) || !std::isfinite(request.beginning.acceleration) || !std::isfinite(request.ending.velocity) || !std::isfinite(request.ending.acceleration) || request.beginning.velocity < 0.0 || request.ending.velocity < 0.0 || request.settings.maximumCorrectionPasses == 0 || (request.settings.boundaryAccelerationMode != BoundaryAccelerationMode::Zero && request.settings.boundaryAccelerationMode != BoundaryAccelerationMode::Optimized)) {
+        if (!std::isfinite(request.beginning.velocity) || !std::isfinite(request.beginning.acceleration) || !std::isfinite(request.ending.velocity) || !std::isfinite(request.ending.acceleration) || request.beginning.velocity < 0.0 || request.ending.velocity < 0.0 || request.settings.maximumCorrectionPasses == 0 || (request.settings.boundaryAccelerationMode != BoundaryAccelerationMode::Zero && request.settings.boundaryAccelerationMode != BoundaryAccelerationMode::Optimized && request.settings.boundaryAccelerationMode != BoundaryAccelerationMode::Spatial)) {
             return std::unexpected(PlanningError {
                 .code = PlanningErrorCode::InvalidInput,
                 .message = "path planning received invalid boundary state or solver settings",

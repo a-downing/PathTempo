@@ -79,8 +79,10 @@ namespace path_tempo::example {
                     mode = ContinuousPathMode::Zero;
                 } else if (*value == "optimized") {
                     mode = ContinuousPathMode::Optimized;
+                } else if (*value == "spatial") {
+                    mode = ContinuousPathMode::Spatial;
                 } else {
-                    return std::unexpected("option -m must be 'zero' or 'optimized', found '" + std::string(*value) + "'");
+                    return std::unexpected("option -m must be 'zero', 'optimized' or 'spatial', found '" + std::string(*value) + "'");
                 }
 
                 continue;
@@ -169,7 +171,13 @@ namespace path_tempo::example {
     }
 
     std::string_view modeArgument(const ContinuousPathMode mode) {
-        return mode == ContinuousPathMode::Zero ? "zero" : "optimized";
+        switch (mode) {
+            case ContinuousPathMode::Zero: return "zero";
+            case ContinuousPathMode::Optimized: return "optimized";
+            case ContinuousPathMode::Spatial: return "spatial";
+        }
+
+        return "unknown";
     }
 
     std::string_view unitArgument(const Unit unit) {

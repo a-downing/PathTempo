@@ -219,9 +219,12 @@ int main(const int argc, char **argv) {
     path_tempo::PathPlanningSettings settings;
     settings.applySampledCorrections = true;
     settings.maximumCorrectionPasses = 128;
-    settings.boundaryAccelerationMode = options->mode == path_tempo::example::ContinuousPathMode::Zero
-        ? path_tempo::BoundaryAccelerationMode::Zero
-        : path_tempo::BoundaryAccelerationMode::Optimized;
+    using Mode = path_tempo::example::ContinuousPathMode;
+    switch (options->mode) {
+        case Mode::Zero: settings.boundaryAccelerationMode = path_tempo::BoundaryAccelerationMode::Zero; break;
+        case Mode::Optimized: settings.boundaryAccelerationMode = path_tempo::BoundaryAccelerationMode::Optimized; break;
+        case Mode::Spatial: settings.boundaryAccelerationMode = path_tempo::BoundaryAccelerationMode::Spatial; break;
+    }
 
     path_tempo::PathPlanner planner;
     const auto planningStarted = std::chrono::steady_clock::now();
@@ -242,6 +245,13 @@ int main(const int argc, char **argv) {
 
     const auto trajectoryDuration = std::accumulate(planned->timeLaw.segments.begin(), planned->timeLaw.segments.end(), 0.0,
         [](const double total, const auto &segment) { return total + segment.duration; });
+
+    if (options->mode == Mode::Spatial) {
+        const auto &diagnostics = planned->diagnostics;
+        std::println("spatial iterations: {}, repair rounds: {}, grouped floor: {}, accepted: {}",
+            diagnostics.spatialIterations, diagnostics.repairRounds, diagnostics.groupedFloor,
+            diagnostics.spatialOutcome == path_tempo::SpatialOutcome::Accepted);
+    }
 
     std::println("trajectory duration: {:.6f} s", trajectoryDuration);
     std::println("cubic time segments: {}", planned->timeLaw.segments.size());
