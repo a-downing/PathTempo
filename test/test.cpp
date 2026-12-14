@@ -15,6 +15,7 @@
 #include "path_tempo/Version.h"
 
 #include "../src/BoundaryRefinement.h"
+#include "../src/Spatial.h"
 
 namespace {
     // Closed-form line and transition inputs should agree to near machine
@@ -585,6 +586,20 @@ namespace {
         require(map.update(std::span(pieces).subspan(2), {}) && map.reusedSuffixSize() == 2, "dropping a prefix should reuse its suffix");
         require(map.update(pieces, {0.5, 0}) && map.reusedSuffixSize() == 0, "a new terminal state must rebuild the envelope");
         require(!map.update(pieces, {3, 0}) && !map.velocityRange(0, 0), "failed updates must not expose stale geometry");
+    }
+
+    void testSpatialHeadroom() {
+        using path_tempo::detail::spatial::headroomCoefficient;
+        struct Limits {
+            double maximumVelocity, maximumAcceleration, maximumJerk;
+        };
+        const Limits slow{1, 2, 4}, fast{2, 3, 8}, partial{1.125, 3, 8};
+        require(headroomCoefficient(fast, slow, -2) == 0, "braking into a slower piece can peak on the left");
+        require(headroomCoefficient(slow, fast, 2) == 0, "accelerating out of a slower piece can peak on the right");
+        require(headroomCoefficient(fast, slow, 2) == 0.25, "positive acceleration needs room on the slower right");
+        require(headroomCoefficient(slow, fast, -2) == 0.25, "negative acceleration needs room on the slower left");
+        require(headroomCoefficient(slow, slow, 1) == 0.25, "equal speed caps keep the original barrier");
+        require(headroomCoefficient(slow, partial, 1) == 0.0625, "partial headroom retains a ramp reserve");
     }
 
     void testSpatialPlanning() {
@@ -1686,6 +1701,7 @@ int main() {
     testShortTransitionVelocityTolerance();
     testVelocityReachability();
     testSpatialReachability();
+    testSpatialHeadroom();
     testSpatialPlanning();
     testPathInputValidation();
     testMultiPiecePathPlanning();

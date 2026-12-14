@@ -10,6 +10,22 @@
 // A station stores squared speed and tangential acceleration. Each piece
 // couples four consecutive unknowns, giving a three-subdiagonal system.
 namespace path_tempo::detail::spatial {
+    // The station cap V applies on both sides. Only the side containing the
+    // speed peak needs room for the jerk ramp. For |a| <= A, the barrier
+    // v^2 + C a^2 <= V^2 implies v <= V - C a^2/(2V). Credit the ramp side's
+    // extra speed in proportion to a^2/A^2 so v + a^2/(2J) stays below its cap.
+    template <class Piece> double headroomCoefficient(const Piece &left, const Piece &right, double acceleration) {
+        const auto &ramp = acceleration > 0 ? right : left;
+        const double V = std::min(left.maximumVelocity, right.maximumVelocity);
+        const double A = std::min(left.maximumAcceleration, right.maximumAcceleration);
+        const double extra = ramp.maximumVelocity - V;
+        if (extra == 0) {
+            return V / ramp.maximumJerk;
+        }
+
+        return std::max(0., V / ramp.maximumJerk - 2 * V * extra / (A * A));
+    }
+
     // Store the lower triangle only. h[d] = H[row,row-d].
     struct Row {
         double h[4]{}, rhs{};
@@ -318,10 +334,7 @@ namespace path_tempo::detail::spatial {
                 const auto &l = pieces[i - 1], &r = pieces[i];
                 double A = std::min(l.maximumAcceleration, r.maximumAcceleration);
                 double V = std::min(l.maximumVelocity, r.maximumVelocity);
-                // Leave speed headroom for acceleration to unwind. The sign
-                // determines which adjacent jerk limit governs the ramp.
-                const double H = (a > 0 ? r : l).maximumJerk;
-                const double C = V / H;
+                const double C = headroomCoefficient(l, r, a);
                 double gap = V * V - X - C * a * a;
                 if (!(X > 0 && gap > 0 && std::abs(a) < A)) {
                     return false;
