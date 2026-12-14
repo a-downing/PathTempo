@@ -91,15 +91,17 @@ See [docs/design.md](docs/design.md) for the current architecture.
 
 ## Dependencies
 
-PathTempo uses the unmodified upstream Ruckig v0.19.4 release.
+PathTempo pins [a fork of Ruckig v0.19.4](https://github.com/a-downing/ruckig/commit/1be60cc115ffec34c1c37586757940022308a066)
+that fixes short transitions starting or ending at the velocity limit.
 
-They are pinned Git submodules for reproducible source builds and remain private implementation dependencies. Initialize them with:
+Initialize the private implementation dependency and refresh the fork URL in existing checkouts with
 
 ```powershell
+git submodule sync --recursive
 git submodule update --init --recursive
 ```
 
-Installed CMake packages can be used instead by configuring with `-DPATH_TEMPO_USE_BUNDLED_DEPENDENCIES=OFF`.
+Installed CMake packages can be used instead by configuring with `-DPATH_TEMPO_USE_BUNDLED_DEPENDENCIES=OFF`. The installed Ruckig package then determines whether the fix is present.
 
 ## Build
 

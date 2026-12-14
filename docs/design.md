@@ -58,4 +58,4 @@ Velocity-transition distance and reachable-velocity helpers are implemented. Dif
 
 ## Dependencies
 
-Ruckig is an unmodified upstream dependency and remains private to the implementation. Source builds use the pinned Git submodule by default. A parent-provided or installed CMake package target is also supported.
+Ruckig remains private to the implementation. Source builds default to a pinned fork of v0.19.4 with a fix for short transitions at the velocity limit. A parent-provided or installed CMake package target is also supported.
