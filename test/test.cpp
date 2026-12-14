@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "path_tempo/Sampling.h"
+#include "path_tempo/SpatialReachability.h"
 #include "path_tempo/Planner.h"
 #include "path_tempo/Types.h"
 #include "path_tempo/Version.h"
@@ -555,6 +556,37 @@ namespace {
         };
     }
 
+    void testSpatialReachability() {
+        using namespace path_tempo::experimental;
+        SpatialReachability map;
+        std::array<ReachabilityPiece, 4> pieces;
+        pieces.fill({1, 2, 2, 10});
+        require(map.update(pieces, {}), "build a stop envelope");
+
+        // One unit before a stop, linear acceleration requires x = -a.
+        const auto speeds = map.velocityRange(3, -1);
+        require(speeds && std::abs(speeds->minimum - 1) < 1e-12 && std::abs(speeds->maximum - 1) < 1e-12,
+                "fixed acceleration should determine the last entrance speed");
+        require(!map.next(3, {1, 0}) && !map.velocityRange(4, 0), "reject incompatible and out-of-range requests");
+        const auto stop = map.next(3, {1, -1});
+        require(stop && stop->velocity == 0 && stop->acceleration == 0, "reach the requested stop");
+
+        pieces[1].maximumVelocity = 0.75;
+        require(map.update(pieces, {}) && map.reusedSuffixSize() == 2, "a feed change should invalidate its piece and everything before it");
+        SpatialReachability fresh;
+        require(fresh.update(pieces, {}), "rebuild changed limits");
+        for (std::size_t i = 0; i < pieces.size(); ++i) {
+            const auto cached = map.velocityRange(i, 0);
+            const auto rebuilt = fresh.velocityRange(i, 0);
+            require(cached && rebuilt && cached->minimum == rebuilt->minimum && cached->maximum == rebuilt->maximum,
+                    "cached and rebuilt entry ranges should agree");
+        }
+        require(map.velocityRange(2, 0)->maximum <= 0.75, "a shared station must respect both feed caps");
+        require(map.update(std::span(pieces).subspan(2), {}) && map.reusedSuffixSize() == 2, "dropping a prefix should reuse its suffix");
+        require(map.update(pieces, {0.5, 0}) && map.reusedSuffixSize() == 0, "a new terminal state must rebuild the envelope");
+        require(!map.update(pieces, {3, 0}) && !map.velocityRange(0, 0), "failed updates must not expose stale geometry");
+    }
+
     void testSpatialPlanning() {
         using namespace path_tempo;
         require(PathPlanningSettings{}.boundaryAccelerationMode == BoundaryAccelerationMode::Optimized, "optimized must remain the default");
@@ -635,7 +667,24 @@ namespace {
                         "spatial should preserve both endpoint velocities and accelerations");
             }
 
+            request.beginning = {.velocity = 0.5, .acceleration = 0.05};
+            request.ending = {.velocity = 0.5, .acceleration = -0.05};
+            require(!request.settings.experimentalPolygonSeed, "polygon initialization must be opt-in");
+            request.settings.experimentalPolygonSeed = true;
+            const auto polygon = planner.solve(request);
+            require(polygon && polygon->diagnostics.polygonSeedWeight > 0 && polygon->diagnostics.spatialIterations > 0,
+                    "polygon initialization should reach the spatial solver on subdivided lines");
+            const auto &head = polygon->timeLaw.segments.front();
+            const auto &tail = polygon->timeLaw.segments.back();
+            require(std::abs(head.velocity(0) - 0.5) < SOLVER_ENDPOINT_TOLERANCE &&
+                        std::abs(head.acceleration(0) - 0.05) < SOLVER_ENDPOINT_TOLERANCE &&
+                        std::abs(tail.velocity(tail.duration) - 0.5) < SOLVER_ENDPOINT_TOLERANCE &&
+                        std::abs(tail.acceleration(tail.duration) + 0.05) < SOLVER_ENDPOINT_TOLERANCE,
+                    "polygon initialization must preserve fixed endpoint states");
+
             request.beginning = {.velocity = 3};
+            require(!planner.solve(request), "polygon initialization must reject excessive speed");
+            request.settings.experimentalPolygonSeed = false;
             require(!planner.solve(request), "no fallback may exceed the requested speed cap");
         }
     }
@@ -1636,6 +1685,7 @@ int main() {
     testTransitionLimitValidation();
     testShortTransitionVelocityTolerance();
     testVelocityReachability();
+    testSpatialReachability();
     testSpatialPlanning();
     testPathInputValidation();
     testMultiPiecePathPlanning();

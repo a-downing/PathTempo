@@ -40,6 +40,18 @@ request.settings.boundaryAccelerationMode = path_tempo::BoundaryAccelerationMode
 auto result = planner.solve(request);
 ```
 
+For experimental backward reachability initialization, use `-m polygon` in the continuous path example or set `settings.experimentalPolygonSeed = true` with Spatial. [SpatialReachability.h](src/SpatialReachability.h) propagates scalar squared-speed and acceleration polygons backward from the fixed end, then selects interior states forward from the fixed start. The proposal is blended with the usual seed and checked against the Spatial barrier before Newton iteration. `diagnostics.polygonSeedWeight` reports the final pass's blend fraction. Zero means the normal seed was used. The polygons cannot certify coupled feasibility or rule out a feasible trajectory.
+
+**Reusing experimental reachability polygons**
+
+Include [SpatialReachability.h](include/path_tempo/SpatialReachability.h) and keep a `path_tempo::experimental::SpatialReachability` instance per planning context. Call `update(pieces, end)` with ordered `ReachabilityPiece` values (length, speed, acceleration and jerk caps) and a fixed terminal `BoundaryState`. After a successful update:
+
+- `velocityRange(i, acceleration)` suggests speeds for entering piece i, including both adjacent caps.
+- `exitAccelerations(i, entry)` returns the exit acceleration interval. `next(i, entry, fraction)` selects a state within it. The default fraction is 0.95.
+- `reusedSuffixSize()` counts consecutive unchanged pieces at the end. Changing the terminal state invalidates all sections. A feed change rebuilds the changed section and those before it. Appending geometry generally changes the entire backward pass.
+
+Queries use zero-based piece indices. Treat missing results as inconclusive and revalidate all candidates with the original planner. This is a non-real-time helper for proposing states, including potential rolling cuts or feed changes. It does not replace stop proofs or implement feed override.
+
 Inspect `result->diagnostics` after a successful solve. `spatialOutcome` distinguishes an accepted spatial result, a retained baseline, a direct single-piece solve (`FixedEndpoints`), a failed proposal and a solve that never requested spatial timing. `spatialIterations`, `repairRounds` and `groupedFloor` describe the final correction pass. The example permits 128 correction passes. The library default is eight, which can be insufficient on large curved paths.
 
 These checks guarantee the supplied differential stations. They do not prove continuous geometric behavior between stations; callers must provide sufficient sampling or perform a later continuous/materialized proof and request correction.

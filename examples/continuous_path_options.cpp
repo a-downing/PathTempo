@@ -81,8 +81,10 @@ namespace path_tempo::example {
                     mode = ContinuousPathMode::Optimized;
                 } else if (*value == "spatial") {
                     mode = ContinuousPathMode::Spatial;
+                } else if (*value == "polygon") {
+                    mode = ContinuousPathMode::Polygon;
                 } else {
-                    return std::unexpected("option -m must be 'zero', 'optimized' or 'spatial', found '" + std::string(*value) + "'");
+                    return std::unexpected("option -m must be 'zero', 'optimized', 'spatial' or 'polygon', found '" + std::string(*value) + "'");
                 }
 
                 continue;
@@ -175,6 +177,7 @@ namespace path_tempo::example {
             case ContinuousPathMode::Zero: return "zero";
             case ContinuousPathMode::Optimized: return "optimized";
             case ContinuousPathMode::Spatial: return "spatial";
+            case ContinuousPathMode::Polygon: return "polygon";
         }
 
         return "unknown";

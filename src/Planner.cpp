@@ -567,6 +567,7 @@ namespace path_tempo {
 
     struct PathPlanner::Implementation {
         ScalarTransitionPlanner transitionPlanner;
+        experimental::SpatialReachability reachability;
     };
 
     std::size_t ScalarTransition::size() const noexcept {
@@ -1417,7 +1418,9 @@ namespace path_tempo {
 
                 assignBoundaryAccelerations(seedPieces, squared, boundaryStates);
                 if (spatialRequested) {
-                    const bool proposed = detail::spatial::optimize(localPieces, baselineBoundaryStates, boundaryStates, limits, result.diagnostics.spatialIterations);
+                    auto *reachability = settings.experimentalPolygonSeed ? &m_implementation->reachability : nullptr;
+                    const bool proposed = detail::spatial::optimize(localPieces, baselineBoundaryStates, boundaryStates, limits,
+                        result.diagnostics.spatialIterations, reachability, result.diagnostics.polygonSeedWeight);
                     result.diagnostics.spatialOutcome = proposed ? SpatialOutcome::Accepted : SpatialOutcome::ProposalFailed;
                     if (!proposed) {
                         // Refine only validated groups from the conservative seed.

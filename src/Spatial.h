@@ -1,5 +1,7 @@
 #pragma once
 
+#include "SpatialReachability.h"
+
 #include <algorithm>
 #include <cmath>
 #include <span>
@@ -206,7 +208,7 @@ namespace path_tempo::detail::spatial {
     }
 
     template <class Pieces, class States, class Limits>
-    bool optimize(const Pieces &pieces, const States &seed, States &states, const Limits &limits, std::size_t &iterations) {
+    bool optimize(const Pieces &pieces, const States &seed, States &states, const Limits &limits, std::size_t &iterations, experimental::SpatialReachability *reachability, double &polygonWeight) {
         const auto n = pieces.size();
         std::vector<double> z(2 * n + 2), dz(z.size()), trial(z.size()), weights(n + 1);
         std::vector<JerkActivity> activity(n);
@@ -388,6 +390,28 @@ namespace path_tempo::detail::spatial {
                 return false;
             }
             initialize(scale);
+        }
+
+        if (reachability) {
+            auto proposal = z;
+            if (polygonSeed(*reachability, pieces, states.front(), states.back(), proposal)) {
+                // Keep the original strictly feasible seed as an anchor.
+                // Interpolate only internal states and recheck coupled slacks.
+                for (double weight = 0.875; weight >= 0.05; weight *= 0.5) {
+                    trial = z;
+                    for (std::size_t j = 2; j < 2 * n; ++j) {
+                        trial[j] = std::lerp(z[j], proposal[j], weight);
+                    }
+                    if (assemble(trial, 1, false)) {
+                        polygonWeight = weight;
+                        z.swap(trial);
+                        break;
+                    }
+                }
+                if (polygonWeight == 0) {
+                    assemble(z, 1, false);
+                }
+            }
         }
 
         // Minimize the ramp-weighted sum of inverse speeds. Each accepted

@@ -65,6 +65,9 @@ namespace {
         const auto parsed = parse({"-m", "spatial", "-u", "inch", "-a", "10", "-j", "500", "geometry.txt"});
         require(parsed && parsed->mode == path_tempo::example::ContinuousPathMode::Spatial, "spatial should select spatial planning");
         require(modeArgument(parsed->mode) == "spatial", "spatial argument should round trip");
+
+        const auto polygon = parse({"-m", "polygon", "-u", "inch", "-a", "10", "-j", "500", "geometry.txt"});
+        require(polygon && modeArgument(polygon->mode) == "polygon", "polygon argument should round trip");
     }
 
     void testVelocityLimitScaling() {

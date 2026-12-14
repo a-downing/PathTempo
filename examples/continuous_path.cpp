@@ -223,6 +223,9 @@ int main(const int argc, char **argv) {
     switch (options->mode) {
         case Mode::Zero: settings.boundaryAccelerationMode = path_tempo::BoundaryAccelerationMode::Zero; break;
         case Mode::Optimized: settings.boundaryAccelerationMode = path_tempo::BoundaryAccelerationMode::Optimized; break;
+        case Mode::Polygon:
+            settings.experimentalPolygonSeed = true;
+            [[fallthrough]];
         case Mode::Spatial: settings.boundaryAccelerationMode = path_tempo::BoundaryAccelerationMode::Spatial; break;
     }
 
@@ -246,7 +249,10 @@ int main(const int argc, char **argv) {
     const auto trajectoryDuration = std::accumulate(planned->timeLaw.segments.begin(), planned->timeLaw.segments.end(), 0.0,
         [](const double total, const auto &segment) { return total + segment.duration; });
 
-    if (options->mode == Mode::Spatial) {
+    if (settings.experimentalPolygonSeed) {
+        std::println("polygon seed weight: {}", planned->diagnostics.polygonSeedWeight);
+    }
+    if (settings.boundaryAccelerationMode == path_tempo::BoundaryAccelerationMode::Spatial) {
         const auto &diagnostics = planned->diagnostics;
         std::println("spatial iterations: {}, repair rounds: {}, grouped floor: {}, accepted: {}",
             diagnostics.spatialIterations, diagnostics.repairRounds, diagnostics.groupedFloor,

@@ -65,6 +65,7 @@ namespace path_tempo {
         std::size_t maximumCorrectionPasses = detail::DEFAULT_MAXIMUM_CORRECTION_PASSES;
         bool applySampledCorrections = true;
         BoundaryAccelerationMode boundaryAccelerationMode = BoundaryAccelerationMode::Optimized;
+        bool experimentalPolygonSeed = false;
     };
 
     template<std::size_t DoF>
@@ -85,6 +86,7 @@ namespace path_tempo {
         std::size_t spatialIterations = 0;
         std::size_t repairRounds = 0;
         bool groupedFloor = false;
+        double polygonSeedWeight = 0.0;
     };
 
     struct PlannedPath {
