@@ -223,8 +223,8 @@ namespace path_tempo::detail::spatial {
         return true;
     }
 
-    template <class Pieces, class States, class Limits>
-    bool optimize(const Pieces &pieces, const States &seed, States &states, const Limits &limits, std::size_t &iterations, experimental::SpatialReachability *reachability, double &polygonWeight) {
+    template <class Pieces, class States, class Limits, class Settings>
+    bool optimize(const Pieces &pieces, const States &seed, States &states, const Limits &limits, std::size_t &iterations, experimental::SpatialReachability *reachability, double &polygonWeight, const Settings &settings) {
         const auto n = pieces.size();
         std::vector<double> z(2 * n + 2), dz(z.size()), trial(z.size()), weights(n + 1);
         std::vector<JerkActivity> activity(n);
@@ -234,7 +234,9 @@ namespace path_tempo::detail::spatial {
         offsets.reserve(n + 1);
         metrics.reserve(2 * n);
         offsets.push_back(0);
-        for (const auto &piece : pieces) {
+        for (std::size_t i = 0; i < n; ++i) {
+            settings.checkProgress(i);
+            const auto &piece = pieces[i];
             if (piece.requiresCoupledCheck) {
                 for (const auto &station : piece.stations) {
                     metrics.emplace_back(station);
@@ -248,6 +250,7 @@ namespace path_tempo::detail::spatial {
         std::vector<Row> rows(z.size());
         double total = 0;
         for (std::size_t i = 0; i < n; ++i) {
+            settings.checkProgress(i);
             const auto &p = pieces[i];
             if (!std::isfinite(p.maximumJerk + p.maximumAcceleration + p.maximumVelocity)) {
                 return false;
@@ -325,6 +328,7 @@ namespace path_tempo::detail::spatial {
         // Assemble the negative gradient and Hessian. For line search,
         // check the same slacks without touching the factored matrix.
         auto assemble = [&](const auto &x, double mu, bool derivatives) {
+            settings.checkProgress();
             if (derivatives) {
                 std::fill(rows.begin(), rows.end(), Row{});
             }
@@ -350,6 +354,7 @@ namespace path_tempo::detail::spatial {
             }
             const std::size_t inset = exactEnds ? 1 : 0;
             for (std::size_t i = inset; i < n - inset; ++i) {
+                settings.checkProgress(i);
                 const auto &p = pieces[i];
                 auto *block = derivatives ? rows.data() + 2 * i : nullptr;
                 const auto *state = x.data() + 2 * i;

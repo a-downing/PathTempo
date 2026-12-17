@@ -58,6 +58,7 @@ namespace path_tempo {
         pieceIndices.reserve(request.pieces.size());
 
         for (std::size_t pieceIndex = 0; pieceIndex < request.pieces.size(); ++pieceIndex) {
+            request.settings.checkProgress(pieceIndex);
             const auto &piece = request.pieces[pieceIndex];
             const auto inserted = pieceIndices.emplace(piece.id, pieceIndex).second;
 

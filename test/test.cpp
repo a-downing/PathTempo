@@ -629,6 +629,28 @@ namespace {
                            .coordinateJerk = {500, 500, 500}},
                 .settings = {.boundaryAccelerationMode = BoundaryAccelerationMode::Spatial},
             };
+            if (count == 256) {
+                struct Cancelled {};
+                unsigned checks = 0;
+                bool interrupted = false;
+                bool materialized = false;
+                request.settings.checkpoint = [&] {
+                    if (++checks == 32) {
+                        throw Cancelled{};
+                    }
+                };
+                try {
+                    (void)planner.solve(request, [&](const PlannedPath &) {
+                        materialized = true;
+                        return std::vector<PieceCorrection>{};
+                    });
+                } catch (const Cancelled &) {
+                    interrupted = true;
+                }
+                require(interrupted && !materialized, "cancel spatial work before materialization");
+                request.settings.checkpoint = {};
+            }
+
             for (auto [start, finish] : {std::pair{0., 0.}, {0., 1.}, {1., 0.}, {.5, 1.5}, {1.5, .5}, {2., 2.}}) {
                 request.beginning.velocity = start;
                 request.ending.velocity = finish;

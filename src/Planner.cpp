@@ -514,7 +514,7 @@ namespace path_tempo {
 
     // Conservative zero-acceleration boundary velocities used as the feasible
     // fallback floor for local repair.
-    std::expected<std::vector<double>, PlanningError> conservativeVelocityFloor(const std::span<detail::ReachabilityCache> cache, const std::span<const SeedPiece> pieces, const std::span<const double> stationCaps, const BoundaryState &beginning, const BoundaryState &ending) {
+    std::expected<std::vector<double>, PlanningError> conservativeVelocityFloor(const std::span<detail::ReachabilityCache> cache, const std::span<const SeedPiece> pieces, const std::span<const double> stationCaps, const BoundaryState &beginning, const BoundaryState &ending, const PathPlanningSettings &settings) {
         std::vector<double> stationVelocity(stationCaps.begin(), stationCaps.end());
         const auto reachabilityPasses = 2 * pieces.size() + REACHABILITY_EXTRA_PASSES;
 
@@ -522,6 +522,7 @@ namespace path_tempo {
             auto maximumChange = 0.0;
 
             for (std::size_t pieceIndex = 0; pieceIndex < pieces.size(); ++pieceIndex) {
+                settings.checkProgress(pieceIndex);
                 const auto &piece = pieces[pieceIndex];
                 const auto reachable = cache[pieceIndex].solve(stationVelocity[pieceIndex], std::min(stationCaps[pieceIndex + 1], piece.maximumVelocity), piece.length, piece.maximumAcceleration, piece.maximumJerk);
 
@@ -537,6 +538,7 @@ namespace path_tempo {
             }
 
             for (std::size_t pieceIndex = pieces.size(); pieceIndex-- > 0;) {
+                settings.checkProgress(pieceIndex);
                 const auto &piece = pieces[pieceIndex];
                 const auto reachable = cache[pieceIndex].solve(stationVelocity[pieceIndex + 1], std::min(stationCaps[pieceIndex], piece.maximumVelocity), piece.length, piece.maximumAcceleration, piece.maximumJerk);
 
@@ -1032,9 +1034,10 @@ namespace path_tempo {
         }
         // A single pass with at least half-window overlap covers every join
         // at the smallest width. Try long ramps before local cleanup.
-        void refine() {
+        void refine(const PathPlanningSettings &settings) {
             for (const std::size_t width : {32, 16, 8, 5, 3, 2}) {
                 for (std::size_t first = 0; first + width <= localPieces.size(); first += width / 2) {
+                    settings.checkProgress(first / (width / 2));
                     tryWindow(first, first + width);
                 }
             }
@@ -1246,13 +1249,13 @@ namespace path_tempo {
                     spatialEligible ? 0.75 : 1.0 - ACCELERATION_SEED_RESERVE});
             }
 
-            auto floor = conservativeVelocityFloor(reachabilityCache, seedPieces, stationCaps, beginning, ending);
+            auto floor = conservativeVelocityFloor(reachabilityCache, seedPieces, stationCaps, beginning, ending, settings);
             // The reachability envelope assumes zero station acceleration. A
             // fixed acceleration may need several pieces to reach that envelope.
             std::optional<PlanningError> floorError;
             if (!floor && spatialEligible && (beginning.velocity > 0 || ending.velocity > 0)) {
                 floorError = floor.error();
-                floor = conservativeVelocityFloor(reachabilityCache, seedPieces, stationCaps, {}, {});
+                floor = conservativeVelocityFloor(reachabilityCache, seedPieces, stationCaps, {}, {}, settings);
             }
             if (!floor) {
                 return std::unexpected(floorError.value_or(floor.error()));
@@ -1294,6 +1297,7 @@ namespace path_tempo {
             auto maximumBaselineCorrection = 1.0;
 
             for (std::size_t pieceIndex = first; pieceIndex < end; ++pieceIndex) {
+                settings.checkProgress(pieceIndex - first);
                 const auto &piece = localPieces[pieceIndex];
                 const auto &from = baselineBoundaryStates[pieceIndex];
                 const auto &to = baselineBoundaryStates[pieceIndex + 1];
@@ -1420,7 +1424,7 @@ namespace path_tempo {
                 if (spatialRequested) {
                     auto *reachability = settings.experimentalPolygonSeed ? &m_implementation->reachability : nullptr;
                     const bool proposed = detail::spatial::optimize(localPieces, baselineBoundaryStates, boundaryStates, limits,
-                        result.diagnostics.spatialIterations, reachability, result.diagnostics.polygonSeedWeight);
+                        result.diagnostics.spatialIterations, reachability, result.diagnostics.polygonSeedWeight, settings);
                     result.diagnostics.spatialOutcome = proposed ? SpatialOutcome::Accepted : SpatialOutcome::ProposalFailed;
                     if (!proposed) {
                         // Refine only validated groups from the conservative seed.
@@ -1446,6 +1450,7 @@ namespace path_tempo {
                 std::vector<std::size_t> failed;
 
                 const auto solvePiece = [&](const std::size_t pieceIndex) -> bool {
+                    settings.checkProgress(pieceIndex);
                     const auto &piece = localPieces[pieceIndex];
                     const auto transition = m_implementation->transitionPlanner.solveSpeculative({
                         .piece = piece.id,
@@ -1493,6 +1498,7 @@ namespace path_tempo {
                 const auto maximumRepairRounds = 2 * localPieces.size() + BOUNDARY_REPAIR_EXTRA_ROUNDS;
 
                 for (std::size_t repairRound = 0; !failed.empty(); ++repairRound) {
+                    settings.checkProgress();
                     result.diagnostics.repairRounds = repairRound + 1;
                     if (repairRound == maximumRepairRounds) {
                         boundaryStates = baselineBoundaryStates;
@@ -1772,7 +1778,7 @@ namespace path_tempo {
                 };
 
                 if (spatialRequested) {
-                    groups.refine();
+                    groups.refine(settings);
                 } else {
                     runSweeps(BOUNDARY_STATE_REFINEMENT_MAXIMUM_SWEEPS, BOUNDARY_STATE_REFINEMENT_DURATION_RESOLUTION, [&](const std::size_t station, double &improvement) {
                         improvement += refineAcceleration(station);
@@ -1823,6 +1829,7 @@ namespace path_tempo {
                 refinedPathDistance += localPieces[pieceIndex].length;
             }
 
+            settings.checkProgress();
             if (materializationCorrection) {
                 const auto requested = materializationCorrection(result);
 

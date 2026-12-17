@@ -66,6 +66,15 @@ namespace path_tempo {
         bool applySampledCorrections = true;
         BoundaryAccelerationMode boundaryAccelerationMode = BoundaryAccelerationMode::Optimized;
         bool experimentalPolygonSeed = false;
+        // Optional synchronous cancellation point. An exception propagates
+        // out of solve, discarding its private trial state.
+        std::function<void()> checkpoint{};
+
+        void checkProgress(std::size_t index = 0) const {
+            if (index % 64 == 0 && checkpoint) {
+                checkpoint();
+            }
+        }
     };
 
     template<std::size_t DoF>
