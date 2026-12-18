@@ -20,9 +20,9 @@ namespace path_tempo {
         constexpr std::size_t REACHABILITY_EXTRA_PASSES = 8;
         // Fifty-two bisections span the significand precision of a double.
         constexpr unsigned VELOCITY_BISECTION_ITERATIONS = 52;
-        // Safeguarded Newton inversion normally converges in a few steps. If it
+        // Safeguarded Halley inversion normally converges in a few steps. If it
         // does not, forty bisections retain the old near-machine resolution.
-        constexpr unsigned STATION_TIME_NEWTON_ITERATIONS = 12;
+        constexpr unsigned STATION_TIME_HALLEY_ITERATIONS = 12;
         constexpr unsigned STATION_TIME_INVERSION_MAXIMUM_ITERATIONS = 52;
         constexpr double STATION_TIME_INVERSION_EPSILON_MULTIPLIER = 8.0;
         // Values at this scale are below useful double-precision resolution for
@@ -126,8 +126,11 @@ namespace path_tempo {
                 }
 
                 const auto velocity = segment.velocity(time);
-                const auto newton = velocity > NUMERICAL_ZERO_TOLERANCE ? time - error / velocity : time;
-                time = iteration < STATION_TIME_NEWTON_ITERATIONS && newton > low && newton < high ? newton : std::midpoint(low, high);
+                // Halley's correction uses both derivatives of the cubic.
+                // Near rest or outside the bracket, bisect instead.
+                const auto denominator = velocity * velocity - 0.5 * error * segment.acceleration(time);
+                const auto trial = velocity > NUMERICAL_ZERO_TOLERANCE && denominator > 0 ? time - error * velocity / denominator : time;
+                time = iteration < STATION_TIME_HALLEY_ITERATIONS && trial > low && trial < high ? trial : std::midpoint(low, high);
             }
 
             return std::midpoint(low, high);
@@ -856,7 +859,7 @@ namespace path_tempo {
         // A fastest scalar transition can reverse or violate a coupled limit.
         // Two equal half-times h give L = (v+w)h + (a-b)h^2/3. Use the
         // cancellation-free smaller root and validate both cubic phases.
-        bool interpolate(std::size_t i) {
+        bool interpolate(std::size_t i, bool requireNearOptimal = false) {
             const auto &p = localPieces[i];
             const auto x = boundaryStates[i], y = boundaryStates[i + 1];
             const double avg = (x.velocity + y.velocity) / 2;
@@ -865,6 +868,18 @@ namespace path_tempo {
                 return false;
             }
             const double h = p.length / (avg + std::sqrt(disc));
+
+            // With fixed endpoint speeds, v(t) lies below their chord
+            // plus J*t*(T-t)/2. Integrate this envelope to rule out even
+            // a 1% faster transition before skipping the general solve.
+            if (requireNearOptimal) {
+                constexpr double minimumTimeFraction = 0.99;
+                const double t = minimumTimeFraction * (2 * h);
+                if (!(t * (avg + p.maximumJerk * t * t / 12) < p.length)) {
+                    return false;
+                }
+            }
+
             const double j = (y.acceleration - x.acceleration) / (2 * h);
             const double dj = (y.velocity - x.velocity - (x.acceleration + y.acceleration) * h) / (h * h);
             if (!(h > 0 && std::isfinite(h) && std::abs(j) + std::abs(dj) <= p.maximumJerk)) {
@@ -1271,11 +1286,11 @@ namespace path_tempo {
             };
             initializeFloor();
             std::size_t first = 0, end = localPieces.size();
+            TransitionGroups baselineGroups{localPieces, m_implementation->transitionPlanner, validGroup, baselineBoundaryStates, baselineTransitions};
             bool groupedFloor = false;
             if (spatialEligible && (floorError || std::abs(beginning.acceleration) > NUMERICAL_ZERO_TOLERANCE ||
                                     std::abs(ending.acceleration) > NUMERICAL_ZERO_TOLERANCE)) {
-                TransitionGroups groups{localPieces, m_implementation->transitionPlanner, validGroup, baselineBoundaryStates, baselineTransitions};
-                groupedFloor = groups.connect(first, end);
+                groupedFloor = baselineGroups.connect(first, end);
                 if (coupledCheckFailure) {
                     return std::unexpected(*coupledCheckFailure);
                 }
@@ -1310,6 +1325,16 @@ namespace path_tempo {
                 }
 
                 baselineKeys[pieceIndex] = key;
+                // On short curves, free scalar jerk for the geometric terms
+                // before a full-jerk trial forces another correction pass.
+                if (spatialEligible && settings.applySampledCorrections && piece.requiresCoupledCheck && baselineGroups.interpolate(pieceIndex, true)) {
+                    baselineCorrections[pieceIndex] = 1.0;
+                    continue;
+                }
+                if (coupledCheckFailure) {
+                    return std::unexpected(*coupledCheckFailure);
+                }
+
                 const auto transition = m_implementation->transitionPlanner.solve({
                     .piece = piece.id,
                     .length = piece.length,
@@ -1406,7 +1431,12 @@ namespace path_tempo {
                     }
                 }
 
-                smoothVelocityEnvelope(seedPieces, stationCaps, squared);
+                // Spatial uses the envelope only to normalize its objective.
+                // Its Newton variables start at the conservative floor and
+                // replace all interior accelerations.
+                if (!spatialRequested) {
+                    smoothVelocityEnvelope(seedPieces, stationCaps, squared);
+                }
 
                 for (std::size_t station = 1; station + 1 < stationCount; ++station) {
                     squared[station] = std::max(squared[station], (*floor)[station] * (*floor)[station]);
@@ -1420,8 +1450,9 @@ namespace path_tempo {
                     boundaryStates[station] = {.velocity = std::sqrt(squared[station])};
                 }
 
-                assignBoundaryAccelerations(seedPieces, squared, boundaryStates);
-                if (spatialRequested) {
+                if (!spatialRequested) {
+                    assignBoundaryAccelerations(seedPieces, squared, boundaryStates);
+                } else {
                     auto *reachability = settings.experimentalPolygonSeed ? &m_implementation->reachability : nullptr;
                     const bool proposed = detail::spatial::optimize(localPieces, baselineBoundaryStates, boundaryStates, limits,
                         result.diagnostics.spatialIterations, reachability, result.diagnostics.polygonSeedWeight, settings);
@@ -1473,6 +1504,9 @@ namespace path_tempo {
 
                 TransitionGroups groups{localPieces, m_implementation->transitionPlanner, validGroup, boundaryStates, transitions};
                 const auto validatePiece = [&](std::size_t i) {
+                    if (spatialRequested && settings.applySampledCorrections && localPieces[i].requiresCoupledCheck && groups.interpolate(i, true)) {
+                        return true;
+                    }
                     if (solvePiece(i) && validGroup(localPieces[i], transitions[i])) {
                         return true;
                     }

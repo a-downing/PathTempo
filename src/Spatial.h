@@ -92,7 +92,7 @@ namespace path_tempo::detail::spatial {
 
     // For linear acceleration in the two halves of a piece, integrating
     // dx/ds = 2a determines the midpoint acceleration and both slopes.
-    template <class Piece, class Limits>
+    template <bool derivatives, class Piece, class Limits>
     bool spatialPiece(const Piece &p, const Limits &limits, const double *x, Row *rows, double length, double curvature2,
                       std::span<const JerkMetric> metrics, JerkActivity *activity = nullptr) {
         const double h = 1 / length;
@@ -103,7 +103,7 @@ namespace path_tempo::detail::spatial {
             if (!(slack > 0)) {
                 return false;
             }
-            if (!rows) {
+            if constexpr (!derivatives) {
                 return true;
             }
             // Accumulate the negative barrier gradient and a positive
@@ -156,7 +156,7 @@ namespace path_tempo::detail::spatial {
             double g[4]{};
             for (bool midPoint : {true, false}) {
                 const double speed2 = midPoint ? center : X;
-                if (rows) {
+                if constexpr (derivatives) {
                     for (int i = 0; i < 4; ++i) {
                         g[i] = -slope * (slope * (!midPoint ? double(i == side) : dx[i]) + 2 * speed2 * ds[i]);
                     }
@@ -165,7 +165,7 @@ namespace path_tempo::detail::spatial {
                     return false;
                 }
             }
-            if (!metrics.empty() && (!rows || !activity || activity->active[side / 2])) {
+            if (!metrics.empty() && (!derivatives || !activity || activity->active[side / 2])) {
                 // The midpoint has a different one-sided jerk on each half.
                 // Use the largest sampled norm for this side, including its
                 // speed, acceleration and slope derivatives.
@@ -180,14 +180,14 @@ namespace path_tempo::detail::spatial {
                         dX = xPart;
                     }
                 }
-                if (rows) {
+                if constexpr (derivatives) {
                     for (int i = 0; i < 4; ++i) {
                         g[i] = -worst * dx[i] - 2 * center * (dS * ds[i] + dA * dm[i] + dX * dx[i]);
                     }
                 }
                 const double squared = center * worst;
                 const double limit = limits.pathJerk * limits.pathJerk;
-                if (!rows && activity) {
+                if (!derivatives && activity) {
                     activity->active[side / 2] = squared >= JerkActivity::fraction * JerkActivity::fraction * limit;
                 }
                 if (!barrier(limit - squared, g, ds, 2 * center)) {
@@ -358,7 +358,12 @@ namespace path_tempo::detail::spatial {
                 const auto &p = pieces[i];
                 auto *block = derivatives ? rows.data() + 2 * i : nullptr;
                 const auto *state = x.data() + 2 * i;
-                if (!spatialPiece(p, limits, state, block, modelLength(i), curvature2[i], samplesFor(i), &activity[i])) {
+                const auto length = modelLength(i);
+                const auto samples = samplesFor(i);
+                const bool feasible = derivatives
+                    ? spatialPiece<true>(p, limits, state, block, length, curvature2[i], samples, &activity[i])
+                    : spatialPiece<false>(p, limits, state, nullptr, length, curvature2[i], samples, &activity[i]);
+                if (!feasible) {
                     return false;
                 }
             }
@@ -502,7 +507,7 @@ namespace path_tempo::detail::spatial {
                 // line search. Recheck them with all derivatives disabled
                 // and all constraints enabled, keeping prior accepted snaps.
                 const auto fits = [&](std::size_t j) {
-                    return spatialPiece(pieces[j], limits, z.data() + 2 * j, nullptr, modelLength(j), curvature2[j], samplesFor(j));
+                    return spatialPiece<false>(pieces[j], limits, z.data() + 2 * j, nullptr, modelLength(j), curvature2[j], samplesFor(j));
                 };
                 const double oldX = z[2 * i], oldA = z[2 * i + 1];
                 z[2 * i] = V * V;

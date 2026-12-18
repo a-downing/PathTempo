@@ -1474,6 +1474,27 @@ namespace {
         require(jerkLimited.error().code == path_tempo::PlanningErrorCode::InvalidInput, "a boundary above a tiny-third-derivative velocity cap should be an input error");
     }
 
+    void testShortSpatialCurve() {
+        using namespace path_tempo;
+        // The second cap fixes the join at or below 0.9. On the first
+        // arc a scalar speed peak would brake at full negative jerk,
+        // adding to the circle's tangential -v^3 term. Cruise fits both.
+        const auto first = sampledUnitCircleInterval(71, 0.0, 0.003, 1.0);
+        const auto second = sampledUnitCircleInterval(72, 0.003, 0.006, 0.9);
+        const std::array pieces{first.view(), second.view()};
+        PathPlanner planner;
+        const auto plan = planner.solve(PathPlanningRequest<3>{
+            .pieces = pieces,
+            .beginning = {.velocity = 0.9},
+            .ending = {.velocity = 0.9},
+            .limits = {.pathAcceleration = 2.0, .pathJerk = 1.0,
+                       .coordinateVelocity = {2, 2, 2}, .coordinateAcceleration = {2, 2, 2}, .coordinateJerk = {1, 1, 1}},
+            .settings = {.maximumCorrectionPasses = 1, .boundaryAccelerationMode = BoundaryAccelerationMode::Spatial},
+        });
+        require(plan && plan->diagnostics.correctedPieces == 0, "short coupled arcs should admit a direct transition without reducing the limits");
+        require(std::abs(plan->diagnostics.trajectoryDuration - 0.006 / 0.9) < SOLVER_ENDPOINT_TOLERANCE, "short arcs should preserve cruise speed");
+    }
+
     void testMultiPieceCurvedPlanning(path_tempo::BoundaryAccelerationMode mode) {
         auto first = sampledUnitCircleInterval(71, 0.0, std::numbers::pi / 4.0, 2.0, 16);
         auto second = sampledUnitCircleInterval(72, std::numbers::pi / 4.0, std::numbers::pi / 2.0, 2.0, 16);
@@ -1725,6 +1746,7 @@ int main() {
     testSpatialReachability();
     testSpatialHeadroom();
     testSpatialPlanning();
+    testShortSpatialCurve();
     testPathInputValidation();
     testMultiPiecePathPlanning();
     testMultiPiecePathUsesNonzeroBoundaryAcceleration();
