@@ -172,7 +172,7 @@ namespace path_tempo {
                 std::span<const double> curvature;
                 std::span<const double> thirdDerivative;
             };
-            std::vector<Station> stations;
+            std::span<const Station> stations;
         };
 
         struct CoupledLimits {

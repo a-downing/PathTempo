@@ -56,7 +56,7 @@ The solver must either fail or return a minimum-duration, forward-only transitio
 - never reverses scalar path direction; and
 - exposes constant-jerk phases so position, velocity, and acceleration can be evaluated at any local time.
 
-The multi-piece algorithm treats this primitive as the authoritative test of scalar feasibility. A proposal inferred from reachability formulas is never accepted merely because those formulas say it is reachable.
+The general transition solver supplies the baseline whenever a specialized construction does not apply. Every construction must produce checked cubics. A reachability estimate alone cannot establish feasibility.
 
 ## Numerical constants
 
@@ -137,6 +137,8 @@ Also tighten velocity using aggregate geometric magnitudes:
 V = min(V, sqrt(pathAccelerationLimit / norm(q2)))
 V = min(V, cbrt(pathJerkLimit / norm(q3)))
 ```
+
+The limits are constant within each piece. Take the largest absolute value of each component over the stations before dividing. For aggregate limits, take the largest vector norm at any one station. Components can peak at different stations, so combining their separate maxima into a norm would overconstrain the piece. Minimize the bounds on squared and cubed speed before taking one square root and one cube root per piece. When squaring loses the scale of a derivative vector, use scaled `hypot` to calculate its norm.
 
 These limits intentionally separate the derivative terms. They are safe seeds, not a proof of the complete coupled acceleration and jerk expressions. The coupled check later evaluates all terms together.
 
@@ -250,7 +252,24 @@ Do not alter the fixed endpoints. Instead, fail if an endpoint is unreachable by
 
 Stop when the largest velocity reduction in a complete forward/backward pair is no greater than `1e-11`, or after `2*n + 8` pairs. The resulting velocities are `floorVelocity[i]`.
 
-Materialize every conservative piece with `SolveTransition`, using zero acceleration at internal boundaries. Failure here is a planning failure, because all later proposal states depend on this baseline.
+Materialize every conservative piece using zero acceleration at internal boundaries. Failure to construct a checked transition is a planning failure.
+
+### Direct transitions in Zero mode
+
+For zero endpoint accelerations, let `u` and `v` be the entry and exit speeds. Equal speeds at the speed cap give one cruise of duration `L / u`. For a speed peak without a cruise or acceleration plateau, use jerks `+J, -J, +J` for durations `r, h, s`. Integrating acceleration, speed and position gives
+
+```text
+h = r + s
+d = r - s = (v - u) / (J*h)
+D(h) = h * (u + v + J*(h*h - d*d)/4)
+D'(h) = u + v + J*(3*h*h + d*d)/4
+```
+
+This profile maximizes distance in time `T = 2h` under the jerk bound alone. Fixed endpoint acceleration and speed fix the integrals of `j(t)` and `t*j(t)`. The distance integral weights jerk by `(T-t)^2/2`. Subtracting an affine function of time from that weight changes the integral by a constant across all feasible profiles. Choose the equivalent weight `(t-r)*(t-r-h)/2`. Its sign selects exactly the three jerks above. If `abs(d) > h`, even the requested speed change is impossible in that time.
+
+On the feasible branch `D` increases and is convex. Start at the upper bound `L / (u + v)` when defined and take at most five Newton steps to solve `D(h) = L`. Require a residual within eight double-precision epsilons times `L`. Reconstruct the cubics with `r = (h + d)/2` and `s = (h - d)/2`. Check positive phase times, endpoint states, acceleration limits and speed extrema including the interior peak. Use the general solver for nonzero endpoint accelerations, unsuitable roots and failed checks.
+
+On a curved piece with sampled corrections enabled, Zero first tries a lower-jerk pair when the endpoints allow it. Equal half-times `b = L / (u + v)` require opposite jerks starting at `(v - u) / b^2`. Require at least 1% unused scalar jerk and rule out a 1% shorter solution using the distance bound at `h = 0.99*b`. Keep a cruise at the speed cap as one phase. The pair must pass every scalar and coupled check before it can replace a full-jerk trial. This can avoid slowing the neighboring pieces to resolve a geometric jerk violation. The time comparison applies to this piece at fixed boundary speeds.
 
 ### Correct the baseline before optimization
 
@@ -574,7 +593,7 @@ function PlanPath(pieces, beginning, ending, limits, settings, strongerVerifier)
 
         floorVelocity = conservative forward/backward fixed point(caps)
         baselineStates = fixed endpoints plus zero-acceleration internal states
-        baselineTransitions = SolveTransition for every piece
+        baselineTransitions = checked direct transitions where applicable, otherwise SolveTransition
 
         if sampled coupled checks are enabled:
             sampledScales = coupled scales of baselineTransitions
@@ -624,7 +643,7 @@ A conforming implementation preserves these invariants:
 - Beginning and ending velocity and acceleration never change.
 - Every internal boundary has one shared velocity and acceleration for both adjacent pieces.
 - Zero mode keeps every internal boundary acceleration at zero and skips all proposal refinement.
-- Every accepted piece is feasible according to the authoritative fixed-distance transition solver.
+- Every accepted piece has a checked forward-only fixed-distance transition.
 - When sampled coupled checks are enabled, every accepted proposal transition passes them within `1e-9` relative time-scale significance.
 - Joint and velocity refinement commit only strict local duration reductions. Acceleration refinement may instead select a smaller absolute acceleration within the `1e-6` duration resolution.
 - The final non-zero profile is used only if it is strictly faster than the conservative profile.

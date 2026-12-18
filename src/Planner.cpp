@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cmath>
 #include <format>
+#include <initializer_list>
 #include <numeric>
 #include <optional>
 #include <utility>
@@ -856,10 +857,116 @@ namespace path_tempo {
             return true;
         }
 
+        struct Phase {
+            double duration;
+            double jerk;
+        };
+
+        // Reconstruct from the emitted coefficients and check the actual
+        // extrema, including the speed peak inside a negative jerk phase.
+        bool buildTransition(std::size_t i, std::initializer_list<Phase> phases, ScalarTransition &result) const {
+            const auto &piece = localPieces[i];
+            result.beginning = boundaryStates[i];
+            result.ending = boundaryStates[i + 1];
+            auto time = 0.0;
+            auto distance = 0.0;
+            auto velocity = result.beginning.velocity;
+            auto acceleration = result.beginning.acceleration;
+
+            for (const auto [duration, jerk] : phases) {
+                const auto end = time + duration;
+                if (!(end > time && std::isfinite(end))) {
+                    return false;
+                }
+
+                const CubicTimeSegment segment{piece.id, duration, distance, velocity, acceleration / 2.0, jerk / 6.0};
+                if (!respectsLimits(piece, segment) || !result.push(segment)) {
+                    return false;
+                }
+
+                time = end;
+                distance = segment.position(duration);
+                velocity = segment.velocity(duration);
+                acceleration = segment.acceleration(duration);
+            }
+
+            return std::abs(distance - piece.length) <= transitionDistanceTolerance(piece.length) &&
+                std::abs(velocity - result.ending.velocity) <= TRANSITION_ABSOLUTE_TOLERANCE &&
+                std::abs(acceleration - result.ending.acceleration) <= TRANSITION_ABSOLUTE_TOLERANCE;
+        }
+
+        // With no speed or acceleration plateau, the jerks +J, -J, +J
+        // has durations r, h, s. Zero final acceleration gives h = r + s,
+        // v1 - v0 = J*h*(r - s) and L = h*(v0 + v1 + J*r*s).
+        // For a feasible switch pair this maximizes distance in time 2h
+        // under the jerk bound alone. Here difference = r - s.
+        static double peakDistance(double h, double difference, double speedSum, double jerk) {
+            return h * (speedSum + 0.25 * jerk * (h * h - difference * difference));
+        }
+
+        bool zeroAccelerationTransition(std::size_t i) {
+            const auto &piece = localPieces[i];
+            const auto from = boundaryStates[i];
+            const auto to = boundaryStates[i + 1];
+            if (from.acceleration != 0.0 || to.acceleration != 0.0) {
+                return false;
+            }
+
+            const auto sum = from.velocity + to.velocity;
+            const auto change = to.velocity - from.velocity;
+            const auto jerk = piece.maximumJerk;
+            ScalarTransition result;
+            if (change == 0.0 && from.velocity == piece.maximumVelocity) {
+                if (!buildTransition(i, {{piece.length / from.velocity, 0.0}}, result)) {
+                    return false;
+                }
+            } else {
+                if (!(sum > 0.0 && std::max(from.velocity, to.velocity) < piece.maximumVelocity)) {
+                    return false;
+                }
+
+                // L / (v0 + v1) bounds h from above. The distance is
+                // increasing and convex on the feasible branch |r - s| <= h.
+                // Bound Newton's work and leave ill-conditioned roots, cruises
+                // and acceleration plateaus to the general solver.
+                constexpr unsigned maximumIterations = 5;
+                const auto tolerance = 8.0 * std::numeric_limits<double>::epsilon() * piece.length;
+                auto h = piece.length / sum;
+                auto difference = change / (jerk * h);
+                for (unsigned iteration = 0; iteration < maximumIterations; ++iteration) {
+                    const auto error = peakDistance(h, difference, sum, jerk) - piece.length;
+                    if (std::abs(error) <= tolerance) {
+                        break;
+                    }
+                    if (!(h > std::abs(difference))) {
+                        return false;
+                    }
+
+                    h -= error / (sum + 0.25 * jerk * (3.0 * h * h + difference * difference));
+                    difference = change / (jerk * h);
+                }
+
+                if (!(std::abs(peakDistance(h, difference, sum, jerk) - piece.length) <= tolerance) ||
+                    !buildTransition(i, {{0.5 * (h + difference), jerk}, {h, -jerk}, {0.5 * (h - difference), jerk}}, result)) {
+                    return false;
+                }
+            }
+
+            transitions[i] = result;
+
+            return true;
+        }
+
+        enum class Interpolation {
+            Repair,
+            SpatialSeed,
+            ZeroSeed,
+        };
+
         // A fastest scalar transition can reverse or violate a coupled limit.
         // Two equal half-times h give L = (v+w)h + (a-b)h^2/3. Use the
         // cancellation-free smaller root and validate both cubic phases.
-        bool interpolate(std::size_t i, bool requireNearOptimal = false) {
+        bool interpolate(std::size_t i, Interpolation use = Interpolation::Repair) {
             const auto &p = localPieces[i];
             const auto x = boundaryStates[i], y = boundaryStates[i + 1];
             const double avg = (x.velocity + y.velocity) / 2;
@@ -869,46 +976,45 @@ namespace path_tempo {
             }
             const double h = p.length / (avg + std::sqrt(disc));
 
-            // With fixed endpoint speeds, v(t) lies below their chord
-            // plus J*t*(T-t)/2. Integrate this envelope to rule out even
-            // a 1% faster transition before skipping the general solve.
-            if (requireNearOptimal) {
-                constexpr double minimumTimeFraction = 0.99;
-                const double t = minimumTimeFraction * (2 * h);
-                if (!(t * (avg + p.maximumJerk * t * t / 12) < p.length)) {
-                    return false;
-                }
-            }
-
             const double j = (y.acceleration - x.acceleration) / (2 * h);
             const double dj = (y.velocity - x.velocity - (x.acceleration + y.acceleration) * h) / (h * h);
             if (!(h > 0 && std::isfinite(h) && std::abs(j) + std::abs(dj) <= p.maximumJerk)) {
                 return false;
             }
+
+            // Only seed with this pair if even a 1% shorter transition
+            // cannot cover the distance. Repair has no such restriction.
+            constexpr double minimumTimeFraction = 0.99;
+            const double trialHalfTime = minimumTimeFraction * h;
+            if (use == Interpolation::ZeroSeed) {
+                // A pair using nearly full jerk rarely avoids a correction.
+                // Keep the single-phase cruise when already at the speed cap.
+                constexpr double minimumJerkReserve = 0.01;
+                if (x.acceleration != 0.0 || y.acceleration != 0.0 || std::abs(dj) > (1.0 - minimumJerkReserve) * p.maximumJerk ||
+                    (x.velocity == y.velocity && x.velocity == p.maximumVelocity)) {
+                    return false;
+                }
+                // If |r - s| > r + s, even the speed change alone is impossible.
+                const auto difference = (y.velocity - x.velocity) / (p.maximumJerk * trialHalfTime);
+                if (std::abs(difference) <= trialHalfTime &&
+                    !(peakDistance(trialHalfTime, difference, x.velocity + y.velocity, p.maximumJerk) < p.length)) {
+                    return false;
+                }
+            } else if (use == Interpolation::SpatialSeed) {
+                // For general accelerations, integrate the chord between
+                // endpoint speeds plus J*t*(T-t)/2.
+                const double t = 2 * trialHalfTime;
+                if (!(t * (avg + p.maximumJerk * t * t / 12) < p.length)) {
+                    return false;
+                }
+            }
+
             ScalarTransition pair;
-            pair.beginning = x;
-            pair.ending = y;
-            double s = 0, v = x.velocity, a = x.acceleration;
-            for (double q : {j + dj, j - dj}) {
-                if (!pair.push({.piece = p.id, .duration = h, .c0 = s, .c1 = v, .c2 = a / 2, .c3 = q / 6})) {
-                    return false;
-                }
-                const auto &seg = pair.back();
-                if (!respectsLimits(p, seg)) {
-                    return false;
-                }
-                s = seg.position(h);
-                v = seg.velocity(h);
-                a = seg.acceleration(h);
-            }
-            if (!(std::abs(s - p.length) <= transitionDistanceTolerance(p.length) && std::abs(v - y.velocity) <= 1e-12 &&
-                  std::abs(a - y.acceleration) <= 1e-12)) {
-                return false;
-            }
-            if (!feasible(p, pair)) {
+            if (!buildTransition(i, {{h, j + dj}, {h, j - dj}}, pair) || !feasible(p, pair)) {
                 return false;
             }
             transitions[i] = pair;
+
             return true;
         }
 
@@ -1110,11 +1216,18 @@ namespace path_tempo {
                 return 1.0;
             }
 
-            auto required = 1.0;
             const auto tolerance = transitionDistanceTolerance(piece.length);
-            const auto consider = [&](const double measured, const double limit, const double exponent) {
-                if (std::isfinite(limit) && measured > limit) {
-                    required = std::max(required, std::pow(measured / limit, exponent));
+
+            // Each scale is monotone in the measured ratio. Keep maxima
+            // across all stations and phase endpoints before taking roots.
+            auto velocityRatio = 1.0;
+            auto accelerationRatio = 1.0;
+            auto jerkRatio = 1.0;
+            auto maximumAccelerationSquared = 0.0;
+            auto maximumJerkSquared = 0.0;
+            const auto consider = [](const double measured, const double limit, double &ratio) {
+                if (measured > limit) {
+                    ratio = std::max(ratio, measured / limit);
                 }
             };
             const auto checkState = [&](const LocalPiece::Station &station, const double velocity,
@@ -1128,13 +1241,13 @@ namespace path_tempo {
                     const auto coordinateJerk = station.tangent[axis] * jerk + 3.0 * station.curvature[axis] * velocity * acceleration + station.thirdDerivative[axis] * velocity * velocity * velocity;
                     accelerationSquared += coordinateAcceleration * coordinateAcceleration;
                     jerkSquared += coordinateJerk * coordinateJerk;
-                    consider(std::abs(coordinateVelocity), limits.coordinateVelocity[axis], 1.0);
-                    consider(std::abs(coordinateAcceleration), limits.coordinateAcceleration[axis], 0.5);
-                    consider(std::abs(coordinateJerk), limits.coordinateJerk[axis], 1.0 / 3.0);
+                    consider(std::abs(coordinateVelocity), limits.coordinateVelocity[axis], velocityRatio);
+                    consider(std::abs(coordinateAcceleration), limits.coordinateAcceleration[axis], accelerationRatio);
+                    consider(std::abs(coordinateJerk), limits.coordinateJerk[axis], jerkRatio);
                 }
 
-                consider(std::sqrt(accelerationSquared), limits.pathAcceleration, 0.5);
-                consider(std::sqrt(jerkSquared), limits.pathJerk, 1.0 / 3.0);
+                maximumAccelerationSquared = std::max(maximumAccelerationSquared, accelerationSquared);
+                maximumJerkSquared = std::max(maximumJerkSquared, jerkSquared);
             };
 
             auto firstSegment = std::size_t {0};
@@ -1160,7 +1273,8 @@ namespace path_tempo {
                     }
 
                     visited = true;
-                    const auto time = stationTime(segment, station.distance);
+                    // Every time on a cruise gives the same v, a and j.
+                    const auto time = segment.c3 == 0.0 && segment.c2 == 0.0 ? 0.0 : stationTime(segment, station.distance);
                     const auto velocity = std::max(0.0, segment.velocity(time));
                     const auto acceleration = segment.acceleration(time);
                     const auto jerk = segment.jerk();
@@ -1206,7 +1320,10 @@ namespace path_tempo {
                 }
             }
 
-            return required;
+            consider(std::sqrt(maximumAccelerationSquared), limits.pathAcceleration, accelerationRatio);
+            consider(std::sqrt(maximumJerkSquared), limits.pathJerk, jerkRatio);
+
+            return std::max({velocityRatio, std::sqrt(accelerationRatio), jerkRatio > 1.0 ? std::pow(jerkRatio, 1.0 / 3.0) : 1.0});
         };
 
         std::optional<PlanningError> coupledCheckFailure;
@@ -1226,6 +1343,7 @@ namespace path_tempo {
             return *required <= 1.0 + CORRECTION_SIGNIFICANCE_TOLERANCE;
         };
 
+        const bool zeroRequested = settings.boundaryAccelerationMode == BoundaryAccelerationMode::Zero;
         const bool spatialRequested = settings.boundaryAccelerationMode == BoundaryAccelerationMode::Spatial;
         const bool spatialEligible = spatialRequested && localPieces.size() >= 2;
         const auto validGroup = [&](const LocalPiece &piece, const ScalarTransition &transition) {
@@ -1327,7 +1445,8 @@ namespace path_tempo {
                 baselineKeys[pieceIndex] = key;
                 // On short curves, free scalar jerk for the geometric terms
                 // before a full-jerk trial forces another correction pass.
-                if (spatialEligible && settings.applySampledCorrections && piece.requiresCoupledCheck && baselineGroups.interpolate(pieceIndex, true)) {
+                if ((zeroRequested || spatialEligible) && settings.applySampledCorrections && piece.requiresCoupledCheck &&
+                    baselineGroups.interpolate(pieceIndex, zeroRequested ? TransitionGroups::Interpolation::ZeroSeed : TransitionGroups::Interpolation::SpatialSeed)) {
                     baselineCorrections[pieceIndex] = 1.0;
                     continue;
                 }
@@ -1335,28 +1454,31 @@ namespace path_tempo {
                     return std::unexpected(*coupledCheckFailure);
                 }
 
-                const auto transition = m_implementation->transitionPlanner.solve({
-                    .piece = piece.id,
-                    .length = piece.length,
-                    .beginning = from,
-                    .ending = to,
-                    .maximumVelocity = piece.maximumVelocity,
-                    .maximumAcceleration = piece.maximumAcceleration,
-                    .maximumJerk = piece.maximumJerk,
-                });
-
-                if (!transition) {
-                    return std::unexpected(PlanningError {
-                        .code = transition.error().code,
-                        .message = std::format("could not materialize conservative path piece {}: {}", pieceIndex, transition.error().message),
+                if (!zeroRequested || !baselineGroups.zeroAccelerationTransition(pieceIndex)) {
+                    const auto transition = m_implementation->transitionPlanner.solve({
+                        .piece = piece.id,
+                        .length = piece.length,
+                        .beginning = from,
+                        .ending = to,
+                        .maximumVelocity = piece.maximumVelocity,
+                        .maximumAcceleration = piece.maximumAcceleration,
+                        .maximumJerk = piece.maximumJerk,
                     });
+
+                    if (!transition) {
+                        return std::unexpected(PlanningError {
+                            .code = transition.error().code,
+                            .message = std::format("could not materialize conservative path piece {}: {}", pieceIndex, transition.error().message),
+                        });
+                    }
+
+                    baselineTransitions[pieceIndex] = *transition;
                 }
 
-                baselineTransitions[pieceIndex] = *transition;
                 auto correction = 1.0;
 
                 if (settings.applySampledCorrections) {
-                    const auto sampledCorrection = coupledTimeScale(piece, *transition);
+                    const auto sampledCorrection = coupledTimeScale(piece, baselineTransitions[pieceIndex]);
                     if (!sampledCorrection) {
                         return std::unexpected(sampledCorrection.error());
                     }
@@ -1400,7 +1522,11 @@ namespace path_tempo {
             result.pieceLimits.reserve(localPieces.size());
             result.diagnostics.correctionPasses = correctionPass + 1;
             auto boundaryStates = baselineBoundaryStates;
-            auto transitions = baselineTransitions;
+
+            // Zero emits the baseline directly. Keep it intact across
+            // materialization retries without copying every fixed-size profile.
+            auto refinedTransitions = zeroRequested ? std::vector<ScalarTransition>{} : baselineTransitions;
+            auto &transitions = zeroRequested ? baselineTransitions : refinedTransitions;
 
             result.diagnostics.groupedFloor = groupedFloor;
             if (spatialRequested && !spatialEligible) {
@@ -1504,7 +1630,7 @@ namespace path_tempo {
 
                 TransitionGroups groups{localPieces, m_implementation->transitionPlanner, validGroup, boundaryStates, transitions};
                 const auto validatePiece = [&](std::size_t i) {
-                    if (spatialRequested && settings.applySampledCorrections && localPieces[i].requiresCoupledCheck && groups.interpolate(i, true)) {
+                    if (spatialRequested && settings.applySampledCorrections && localPieces[i].requiresCoupledCheck && groups.interpolate(i, TransitionGroups::Interpolation::SpatialSeed)) {
                         return true;
                     }
                     if (solvePiece(i) && validGroup(localPieces[i], transitions[i])) {
@@ -1837,7 +1963,8 @@ namespace path_tempo {
                 }
             }
 
-            result.pieceBoundaries = boundaryStates;
+            result.pieceBoundaries = std::move(boundaryStates);
+            result.timeLaw.segments.reserve(3 * localPieces.size());
 
             for (const auto &piece : localPieces) {
                 result.pieceLimits.push_back({

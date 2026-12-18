@@ -1474,7 +1474,115 @@ namespace {
         require(jerkLimited.error().code == path_tempo::PlanningErrorCode::InvalidInput, "a boundary above a tiny-third-derivative velocity cap should be an input error");
     }
 
-    void testShortSpatialCurve() {
+    void testZeroTransitions() {
+        using namespace path_tempo;
+        PathPlanner planner;
+        const auto solve = [&](double length, double from, double to, double cap, double acceleration) {
+            const auto line = sampleLine(Line<3>{{}, {length, 0.0, 0.0}}, 71, cap);
+            require(line.has_value(), "the Zero transition line should sample");
+            const std::array pieces{line->view()};
+            auto limits = testPathLimits();
+            limits.pathAcceleration = acceleration;
+
+            return planner.solve(PathPlanningRequest<3>{
+                .pieces = pieces,
+                .beginning = {.velocity = from},
+                .ending = {.velocity = to},
+                .limits = limits,
+                .settings = {.boundaryAccelerationMode = BoundaryAccelerationMode::Zero},
+            });
+        };
+
+        // Construct the distance independently as two symmetric ramps
+        // meeting at a known speed peak. Exercise both directions and
+        // unequal ramps, including a nearly exhausted braking distance.
+        constexpr double peak = 0.5;
+        constexpr double jerk = 5.0;
+        for (double rise : {0.00001, 0.04, 0.08}) {
+            for (double fall : {0.00001, 0.04, 0.08}) {
+                const auto from = peak - jerk * rise * rise;
+                const auto to = peak - jerk * fall * fall;
+                const auto length = (from + peak) * rise + (to + peak) * fall;
+                const auto plan = solve(length, from, to, 1.0, 2.0);
+                require(plan && plan->timeLaw.segments.size() == 3, "a free speed peak should use three jerk phases");
+                const auto &phases = plan->timeLaw.segments;
+                require(std::abs(phases[0].duration - rise) < ANALYTIC_RESULT_TOLERANCE &&
+                        std::abs(phases[1].duration - rise - fall) < ANALYTIC_RESULT_TOLERANCE &&
+                        std::abs(phases[2].duration - fall) < ANALYTIC_RESULT_TOLERANCE,
+                    "Zero should recover the analytic ramp times");
+                require(std::abs(phases[1].velocity(rise) - peak) < ANALYTIC_RESULT_TOLERANCE &&
+                        std::abs(phases.back().position(phases.back().duration) - length) < ANALYTIC_RESULT_TOLERANCE &&
+                        std::abs(phases.back().velocity(phases.back().duration) - to) < ANALYTIC_RESULT_TOLERANCE &&
+                        std::abs(phases.back().acceleration(phases.back().duration)) < ANALYTIC_RESULT_TOLERANCE,
+                    "Zero should hit the interior speed peak and final PVA");
+            }
+        }
+
+        const auto cruise = solve(0.25, peak, peak, peak, 2.0);
+        require(cruise && cruise->timeLaw.segments.size() == 1 && cruise->timeLaw.segments.front().jerk() == 0.0 &&
+                cruise->diagnostics.trajectoryDuration == 0.5, "cruise at the cap should be one constant-speed phase");
+
+        // The unconstrained peak lies inside the middle phase. Checking
+        // only the phase endpoints would miss this speed violation.
+        const auto limited = solve(0.16, 0.47, 0.47, 0.49, 2.0);
+        require(limited && std::ranges::any_of(limited->timeLaw.segments, [](const auto &phase) {
+            return phase.jerk() == 0.0 && std::abs(phase.velocity(0.0) - 0.49) < SOLVER_ENDPOINT_TOLERANCE;
+        }), "an interior speed violation should force a capped cruise");
+        const auto plateau = solve(0.16, 0.47, 0.47, 1.0, 0.2);
+        for (const auto acceleration : {-0.2, 0.2}) {
+            require(plateau && std::ranges::any_of(plateau->timeLaw.segments, [&](const auto &phase) {
+                return phase.jerk() == 0.0 && std::abs(phase.acceleration(0.0) - acceleration) < SOLVER_ENDPOINT_TOLERANCE;
+            }), "acceleration saturation should force both plateaus");
+        }
+    }
+
+    void testStationLimitReduction() {
+        using namespace path_tempo;
+        // The component maxima occur at different stations. Taking the
+        // norm of those maxima would invent a tighter aggregate limit.
+        std::array stations{
+            DifferentialStation<3>{.distance = 0.0, .tangent = {1, 0, 0}, .curvature = {0, 3, 0}},
+            DifferentialStation<3>{.distance = 0.5, .tangent = {1, 0, 0}, .curvature = {0, 0, 4}},
+            DifferentialStation<3>{.distance = 1.0, .tangent = {1, 0, 0}, .thirdDerivative = {0, 0, 2}},
+        };
+        std::array pieces{PathPiece<3>{.id = 70, .length = 1.0, .maxVelocity = 1.0, .initialLimits = {}, .stations = stations}};
+        PathPlanner planner;
+        auto request = PathPlanningRequest<3>{
+            .pieces = pieces,
+            .beginning = {},
+            .ending = {},
+            .limits = testPathLimits(),
+            .settings = {.applySampledCorrections = false, .boundaryAccelerationMode = BoundaryAccelerationMode::Zero},
+        };
+        const auto aggregate = planner.solve(request);
+        require(aggregate && std::abs(aggregate->pieceLimits[0].velocity - std::sqrt(0.5)) < ANALYTIC_RESULT_TOLERANCE,
+            "the largest actual curvature norm should set the aggregate cap");
+
+        request.limits.coordinateJerk[2] = 0.25;
+        const auto coordinate = planner.solve(request);
+        require(coordinate && std::abs(coordinate->pieceLimits[0].velocity - 0.5) < ANALYTIC_RESULT_TOLERANCE,
+            "a tighter coordinate jerk cap should win over the aggregate cap");
+
+        for (double scale : {1e-200, 1e200}) {
+            pieces[0].maxVelocity = 1.0;
+            stations[0].curvature = {0, 3 * scale, 4 * scale};
+            stations[1].curvature = {};
+            request.limits.pathAcceleration = scale;
+            request.limits.coordinateAcceleration = {1.0, 10 * scale, 10 * scale};
+            request.beginning.velocity = 0.5;
+            request.ending.velocity = 0.5;
+            const auto rejected = planner.solve(request);
+            require(!rejected && rejected.error().code == PlanningErrorCode::InvalidInput,
+                "extreme derivative magnitudes must still constrain the endpoint speed");
+
+            pieces[0].maxVelocity = 0.4;
+            request.beginning.velocity = 0.4;
+            request.ending.velocity = 0.4;
+            require(planner.solve(request).has_value(), "squaring an extreme derivative must not collapse a finite cap to zero");
+        }
+    }
+
+    void testShortCurve(path_tempo::BoundaryAccelerationMode mode) {
         using namespace path_tempo;
         // The second cap fixes the join at or below 0.9. On the first
         // arc a scalar speed peak would brake at full negative jerk,
@@ -1489,10 +1597,33 @@ namespace {
             .ending = {.velocity = 0.9},
             .limits = {.pathAcceleration = 2.0, .pathJerk = 1.0,
                        .coordinateVelocity = {2, 2, 2}, .coordinateAcceleration = {2, 2, 2}, .coordinateJerk = {1, 1, 1}},
-            .settings = {.maximumCorrectionPasses = 1, .boundaryAccelerationMode = BoundaryAccelerationMode::Spatial},
+            .settings = {.maximumCorrectionPasses = 1, .boundaryAccelerationMode = mode},
         });
         require(plan && plan->diagnostics.correctedPieces == 0, "short coupled arcs should admit a direct transition without reducing the limits");
         require(std::abs(plan->diagnostics.trajectoryDuration - 0.006 / 0.9) < SOLVER_ENDPOINT_TOLERANCE, "short arcs should preserve cruise speed");
+    }
+
+    void testZeroCurveJerkReserve() {
+        using namespace path_tempo;
+        const auto arc = sampledUnitCircleInterval(71, 0.0, 0.003, 1.0);
+        const std::array pieces{arc.view()};
+        PathPlanner planner;
+        const auto plan = planner.solve(PathPlanningRequest<3>{
+            .pieces = pieces,
+            .beginning = {.velocity = 0.9},
+            .ending = {.velocity = 0.90000025},
+            .limits = {.pathAcceleration = 2.0, .pathJerk = 1.0,
+                       .coordinateVelocity = {2, 2, 2}, .coordinateAcceleration = {2, 2, 2}, .coordinateJerk = {1, 1, 1}},
+            .settings = {.maximumCorrectionPasses = 1, .boundaryAccelerationMode = BoundaryAccelerationMode::Zero},
+        });
+        require(plan && plan->timeLaw.segments.size() == 2 && plan->diagnostics.correctedPieces == 0,
+            "the two-phase profile should leave enough jerk for the curve on the first pass");
+        const auto &first = plan->timeLaw.segments.front();
+        const auto &last = plan->timeLaw.segments.back();
+        require(first.duration == last.duration && first.jerk() > 0.0 && first.jerk() == -last.jerk() &&
+                std::abs(last.velocity(last.duration) - 0.90000025) < ANALYTIC_RESULT_TOLERANCE &&
+                std::abs(last.acceleration(last.duration)) < ANALYTIC_RESULT_TOLERANCE,
+            "opposite jerk phases must reach the fixed speed with zero acceleration");
     }
 
     void testMultiPieceCurvedPlanning(path_tempo::BoundaryAccelerationMode mode) {
@@ -1746,7 +1877,11 @@ int main() {
     testSpatialReachability();
     testSpatialHeadroom();
     testSpatialPlanning();
-    testShortSpatialCurve();
+    testZeroTransitions();
+    testStationLimitReduction();
+    testZeroCurveJerkReserve();
+    testShortCurve(path_tempo::BoundaryAccelerationMode::Spatial);
+    testShortCurve(path_tempo::BoundaryAccelerationMode::Zero);
     testPathInputValidation();
     testMultiPiecePathPlanning();
     testMultiPiecePathUsesNonzeroBoundaryAcceleration();
@@ -1759,7 +1894,7 @@ int main() {
     testShortJerkPhaseUsesBracketingDifferentialStations();
     testCurvedBoundaryRejectsGeometricJerkViolation();
     testTinyNonzeroGeometryConstrainsBoundaryVelocity();
-    for (const auto mode : {path_tempo::BoundaryAccelerationMode::Optimized, path_tempo::BoundaryAccelerationMode::Spatial}) {
+    for (const auto mode : {path_tempo::BoundaryAccelerationMode::Zero, path_tempo::BoundaryAccelerationMode::Optimized, path_tempo::BoundaryAccelerationMode::Spatial}) {
         testMultiPieceCurvedPlanning(mode);
         testCurvedMovingBoundaryStates(mode, 1);
         testCurvedMovingBoundaryStates(mode, 2);

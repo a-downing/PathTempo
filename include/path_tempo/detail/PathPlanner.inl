@@ -52,6 +52,31 @@ namespace path_tempo {
             });
         }
 
+        for (std::size_t axis = 0; axis < DoF; ++axis) {
+            if (!(request.limits.coordinateVelocity[axis] > 0.0 && request.limits.coordinateAcceleration[axis] > 0.0 && request.limits.coordinateJerk[axis] > 0.0)) {
+                return std::unexpected(PlanningError {
+                    .code = PlanningErrorCode::InvalidInput,
+                    .message = "path planning requires positive coordinate limits",
+                });
+            }
+        }
+
+        // Reserve one stable backing array for every station view in solveLocal.
+        std::vector<LocalPiece::Station> stationStorage;
+        std::size_t totalStations = 0;
+        for (std::size_t i = 0; i < request.pieces.size(); ++i) {
+            request.settings.checkProgress(i);
+            const auto &piece = request.pieces[i];
+            if (piece.stations.size() > stationStorage.max_size() - totalStations) {
+                return std::unexpected(PlanningError {
+                    .code = PlanningErrorCode::CapacityExceeded,
+                    .message = "too many differential stations",
+                });
+            }
+            totalStations += piece.stations.size();
+        }
+        stationStorage.reserve(totalStations);
+
         std::vector<LocalPiece> localPieces;
         localPieces.reserve(request.pieces.size());
         PieceIndexMap pieceIndices;
@@ -86,10 +111,16 @@ namespace path_tempo {
             auto maximumVelocity = std::min(piece.maxVelocity, piece.initialLimits.velocity);
             auto maximumAcceleration = std::min(request.limits.pathAcceleration, piece.initialLimits.acceleration);
             auto maximumJerk = std::min(request.limits.pathJerk, piece.initialLimits.jerk);
-            auto requiresCoupledCheck = false;
+
+            // Limits are constant over the piece. Take component maxima and
+            // whole-vector maxima separately, then invert each bound once.
+            Vector<DoF> maximumTangent{};
+            Vector<DoF> maximumCurvature{};
+            Vector<DoF> maximumThirdDerivative{};
+            auto maximumCurvatureMagnitude = 0.0;
+            auto maximumThirdDerivativeMagnitude = 0.0;
             auto previousDistance = -1.0;
-            std::vector<LocalPiece::Station> stations;
-            stations.reserve(piece.stations.size());
+            const auto firstStation = stationStorage.size();
 
             for (std::size_t stationIndex = 0; stationIndex < piece.stations.size(); ++stationIndex) {
                 const auto &station = piece.stations[stationIndex];
@@ -111,39 +142,27 @@ namespace path_tempo {
                 }
 
                 auto tangentSquared = 0.0;
+                auto curvatureSquared = 0.0;
+                auto thirdDerivativeSquared = 0.0;
 
                 for (std::size_t axis = 0; axis < DoF; ++axis) {
                     const auto tangent = station.tangent[axis];
                     const auto curvature = station.curvature[axis];
                     const auto thirdDerivative = station.thirdDerivative[axis];
-                    const auto coordinateVelocity = request.limits.coordinateVelocity[axis];
-                    const auto coordinateAcceleration = request.limits.coordinateAcceleration[axis];
-                    const auto coordinateJerk = request.limits.coordinateJerk[axis];
 
-                    if (!std::isfinite(tangent) || !std::isfinite(curvature) || !std::isfinite(thirdDerivative) || std::isnan(coordinateVelocity) || coordinateVelocity <= 0.0 || std::isnan(coordinateAcceleration) || coordinateAcceleration <= 0.0 || std::isnan(coordinateJerk) || coordinateJerk <= 0.0) {
+                    if (!std::isfinite(tangent) || !std::isfinite(curvature) || !std::isfinite(thirdDerivative)) {
                         return std::unexpected(PlanningError {
                             .code = PlanningErrorCode::InvalidInput,
-                            .message = std::format("path piece {} has non-finite geometry or invalid coordinate limits", pieceIndex),
+                            .message = std::format("path piece {} has non-finite geometry", pieceIndex),
                         });
                     }
 
                     tangentSquared += tangent * tangent;
-
-                    if (std::abs(tangent) > detail::TANGENT_COMPONENT_ZERO_TOLERANCE) {
-                        maximumVelocity = std::min(maximumVelocity, coordinateVelocity / std::abs(tangent));
-                        maximumAcceleration = std::min(maximumAcceleration, coordinateAcceleration / std::abs(tangent));
-                        maximumJerk = std::min(maximumJerk, coordinateJerk / std::abs(tangent));
-                    }
-
-                    if (curvature != 0.0) {
-                        requiresCoupledCheck = true;
-                        maximumVelocity = std::min(maximumVelocity, std::sqrt(coordinateAcceleration / std::abs(curvature)));
-                    }
-
-                    if (thirdDerivative != 0.0) {
-                        requiresCoupledCheck = true;
-                        maximumVelocity = std::min(maximumVelocity, std::cbrt(coordinateJerk / std::abs(thirdDerivative)));
-                    }
+                    curvatureSquared += curvature * curvature;
+                    thirdDerivativeSquared += thirdDerivative * thirdDerivative;
+                    maximumTangent[axis] = std::max(maximumTangent[axis], std::abs(tangent));
+                    maximumCurvature[axis] = std::max(maximumCurvature[axis], std::abs(curvature));
+                    maximumThirdDerivative[axis] = std::max(maximumThirdDerivative[axis], std::abs(thirdDerivative));
                 }
 
                 if (std::abs(tangentSquared - 1.0) > detail::UNIT_TANGENT_SQUARED_TOLERANCE) {
@@ -160,23 +179,25 @@ namespace path_tempo {
                     --axes;
                 }
 
-                auto curvatureMagnitude = 0.0;
-                auto thirdDerivativeMagnitude = 0.0;
+                // Use scaled hypot if squaring would lose the vector's scale.
+                const auto magnitude = [](const auto &components, const double squared) {
+                    if (std::isnormal(squared)) {
+                        return std::sqrt(squared);
+                    }
 
-                for (std::size_t axis = 0; axis < axes; ++axis) {
-                    curvatureMagnitude = std::hypot(curvatureMagnitude, station.curvature[axis]);
-                    thirdDerivativeMagnitude = std::hypot(thirdDerivativeMagnitude, station.thirdDerivative[axis]);
-                }
+                    auto norm = 0.0;
+                    for (const auto component : components) {
+                        if (component != 0.0) {
+                            norm = std::hypot(norm, component);
+                        }
+                    }
 
-                if (curvatureMagnitude != 0.0) {
-                    maximumVelocity = std::min(maximumVelocity, std::sqrt(request.limits.pathAcceleration / curvatureMagnitude));
-                }
+                    return norm;
+                };
+                maximumCurvatureMagnitude = std::max(maximumCurvatureMagnitude, magnitude(station.curvature, curvatureSquared));
+                maximumThirdDerivativeMagnitude = std::max(maximumThirdDerivativeMagnitude, magnitude(station.thirdDerivative, thirdDerivativeSquared));
 
-                if (thirdDerivativeMagnitude != 0.0) {
-                    maximumVelocity = std::min(maximumVelocity, std::cbrt(request.limits.pathJerk / thirdDerivativeMagnitude));
-                }
-
-                stations.push_back({
+                stationStorage.push_back({
                     .distance = stationDistance,
                     .tangent = std::span(station.tangent).first(axes),
                     .curvature = std::span(station.curvature).first(axes),
@@ -186,11 +207,38 @@ namespace path_tempo {
                 previousDistance = stationDistance;
             }
 
+            const auto stations = std::span{stationStorage}.subspan(firstStation);
             if (stations.front().distance != 0.0 || stations.back().distance != piece.length) {
                 return std::unexpected(PlanningError {
                     .code = PlanningErrorCode::InvalidInput,
                     .message = std::format("path piece {} stations do not cover the complete piece", pieceIndex),
                 });
+            }
+
+            auto squaredCap = std::numeric_limits<double>::infinity();
+            auto cubedCap = std::numeric_limits<double>::infinity();
+            for (std::size_t axis = 0; axis < DoF; ++axis) {
+                if (maximumTangent[axis] > detail::TANGENT_COMPONENT_ZERO_TOLERANCE) {
+                    maximumVelocity = std::min(maximumVelocity, request.limits.coordinateVelocity[axis] / maximumTangent[axis]);
+                    maximumAcceleration = std::min(maximumAcceleration, request.limits.coordinateAcceleration[axis] / maximumTangent[axis]);
+                    maximumJerk = std::min(maximumJerk, request.limits.coordinateJerk[axis] / maximumTangent[axis]);
+                }
+                if (maximumCurvature[axis] > 0.0) {
+                    squaredCap = std::min(squaredCap, request.limits.coordinateAcceleration[axis] / maximumCurvature[axis]);
+                }
+                if (maximumThirdDerivative[axis] > 0.0) {
+                    cubedCap = std::min(cubedCap, request.limits.coordinateJerk[axis] / maximumThirdDerivative[axis]);
+                }
+            }
+
+            const auto requiresCoupledCheck = maximumCurvatureMagnitude > 0.0 || maximumThirdDerivativeMagnitude > 0.0;
+            if (maximumCurvatureMagnitude > 0.0) {
+                squaredCap = std::min(squaredCap, request.limits.pathAcceleration / maximumCurvatureMagnitude);
+                maximumVelocity = std::min(maximumVelocity, std::sqrt(squaredCap));
+            }
+            if (maximumThirdDerivativeMagnitude > 0.0) {
+                cubedCap = std::min(cubedCap, request.limits.pathJerk / maximumThirdDerivativeMagnitude);
+                maximumVelocity = std::min(maximumVelocity, std::cbrt(cubedCap));
             }
 
             if (!std::isfinite(maximumVelocity) || maximumVelocity <= 0.0 || !std::isfinite(maximumAcceleration) || maximumAcceleration <= 0.0 || !std::isfinite(maximumJerk) || maximumJerk <= 0.0) {
@@ -200,7 +248,7 @@ namespace path_tempo {
                 });
             }
 
-            localPieces.push_back({piece.id, piece.length, maximumVelocity, maximumAcceleration, maximumJerk, requiresCoupledCheck, std::move(stations)});
+            localPieces.push_back({piece.id, piece.length, maximumVelocity, maximumAcceleration, maximumJerk, requiresCoupledCheck, stations});
 
             if (pieceIndex > 0) {
                 const auto &previous = request.pieces[pieceIndex - 1].stations.back();
